@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Item, Key, Table};
 
 mod magic_strings;
 
@@ -317,45 +317,55 @@ impl Workspace {
 		let mut wanted: Vec<Wanted> = OWNED.iter().map(|(path, contents)| Wanted { path: self.root.join(path), contents: (*contents).to_owned() }).collect();
 		let root_path = self.root.join(MANIFEST);
 		let doc = self.root_manifest()?;
-		let owner = owner(&doc);
-		// The project's own magic-strings settings live in the table sync rewrites, so they are carried over, as written.
-		let mut level = String::new();
-		for key in [magic_strings::SETTING, magic_strings::ELSEWHERE_SETTING, magic_strings::WHITESPACE_SETTING, magic_strings::PROXIMITY_SETTING] {
-			if let Some(value) = black_item(&doc, owner, key).and_then(toml_edit::Item::as_value) {
-				level.push_str(&format!("{key} = {}\n", value.to_string().trim()));
-			}
-		}
-		// So are its modules' tables, which live under it in a package (a workspace's members keep theirs untouched).
-		if owner == PACKAGE_BLACK
-			&& let Some(modules) = item_at(&doc, PACKAGE_BLACK).and_then(|b| b.get(magic_strings::MODULES_TABLE)).and_then(toml_edit::Item::as_table_like)
-		{
-			for (path, table) in modules.iter() {
-				level.push_str(&format!("\n[{PACKAGE_BLACK}.{}.\"{path}\"]\n", magic_strings::MODULES_TABLE));
-				for (key, value) in table.as_table_like().into_iter().flat_map(|t| t.iter()) {
-					if let Some(value) = value.as_value() {
-						level.push_str(&format!("{key} = {}\n", value.to_string().trim()));
-					}
-				}
-			}
-		}
-		if owner == WORKSPACE_BLACK {
-			// The lints are declared once, for the workspace; every package, the root's included, inherits them.
-			let block = format!("[{WORKSPACE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{}", LINTS.replace("[lints.", "[workspace.lints."));
-			let mut contents = replace_sections(doc, &[WORKSPACE_BLACK, "workspace.lints"], &block);
-			if contents.contains("\n[package]") || contents.starts_with("[package]") {
-				contents = replace_sections(parse(&contents, &root_path)?, &[LINTS_TABLE], INHERIT_LINTS);
-			}
-			wanted.push(Wanted { path: root_path.clone(), contents });
+		let in_workspace = owner(&doc) == WORKSPACE_BLACK;
+		wanted.push(Wanted { path: root_path.clone(), contents: synced_root(doc, &root_path)? });
+		if in_workspace {
 			for member in self.members.iter().filter(|m| **m != root_path) {
-				let contents = replace_sections(read_manifest(member)?, &[LINTS_TABLE], INHERIT_LINTS);
-				wanted.push(Wanted { path: member.clone(), contents });
+				wanted.push(Wanted { path: member.clone(), contents: synced_member(read_manifest(member)?)? });
 			}
-		} else {
-			let block = format!("[{PACKAGE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{LINTS}");
-			wanted.push(Wanted { path: root_path, contents: replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], &block) });
 		}
 		Ok(wanted)
 	}
+}
+
+/// The root manifest, at `path`, as the standards want it: the version, the project's magic-strings settings, and the
+/// lints, or in a workspace the workspace's lints, which a root package inherits.
+fn synced_root(doc: DocumentMut, path: &Path) -> Result<String, String> {
+	let owner = owner(&doc);
+	// The project's own magic-strings settings live in the table sync rewrites, so they are carried over, as written.
+	let mut level = String::new();
+	for key in [magic_strings::SETTING, magic_strings::ELSEWHERE_SETTING, magic_strings::WHITESPACE_SETTING, magic_strings::PROXIMITY_SETTING] {
+		if let Some(value) = black_item(&doc, owner, key).and_then(toml_edit::Item::as_value) {
+			level.push_str(&format!("{key} = {}\n", value.to_string().trim()));
+		}
+	}
+	// So are its modules' tables, which live under it in a package (a workspace's members keep theirs untouched).
+	if owner == PACKAGE_BLACK
+		&& let Some(modules) = item_at(&doc, PACKAGE_BLACK).and_then(|b| b.get(magic_strings::MODULES_TABLE)).and_then(toml_edit::Item::as_table_like)
+	{
+		for (module, table) in modules.iter() {
+			level.push_str(&format!("\n[{PACKAGE_BLACK}.{}.\"{module}\"]\n", magic_strings::MODULES_TABLE));
+			for (key, value) in table.as_table_like().into_iter().flat_map(|t| t.iter()) {
+				if let Some(value) = value.as_value() {
+					level.push_str(&format!("{key} = {}\n", value.to_string().trim()));
+				}
+			}
+		}
+	}
+	if owner == PACKAGE_BLACK {
+		let block = format!("[{PACKAGE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{LINTS}");
+		return replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], &block);
+	}
+	// The lints are declared once, for the workspace; every package, the root's included, inherits them.
+	let block = format!("[{WORKSPACE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{}", LINTS.replace("[lints.", "[workspace.lints."));
+	let contents = replace_sections(doc, &[WORKSPACE_BLACK, "workspace.lints"], &block)?;
+	let doc = parse(&contents, path)?;
+	if doc.contains_key("package") { synced_member(doc) } else { Ok(contents) }
+}
+
+/// A workspace member's manifest as the standards want it: inheriting the workspace's lints.
+fn synced_member(doc: DocumentMut) -> Result<String, String> {
+	replace_sections(doc, &[LINTS_TABLE], INHERIT_LINTS)
 }
 
 /// A package's manifest, by its file name.
@@ -390,13 +400,94 @@ fn parse(text: &str, path: &Path) -> Result<DocumentMut, String> {
 	text.parse().map_err(|e| format!("parsing {}: {e}", path.display()))
 }
 
-/// Removes each dotted section from the manifest and appends `block` in their place, at the end. Always putting the
-/// block last makes the result the same however often it is applied, so check can compare against it.
-fn replace_sections(mut doc: DocumentMut, sections: &[&str], block: &str) -> String {
+/// Removes each dotted section from the manifest and puts the tables of `block` in their place, in the block's order:
+/// each right after the last table under the same top-level key (`[package.metadata.black]` after `[package]` and the
+/// other `[package.*]` tables), or at the end if there is none (`[lints.*]`). Tables under one key stay together, as
+/// TOML linters such as Tombi want. Where a table goes depends only on the rest of the manifest, so the result is the
+/// same however often it is applied, and check can compare against it.
+fn replace_sections(mut doc: DocumentMut, sections: &[&str], block: &str) -> Result<String, String> {
 	for section in sections {
 		remove(doc.as_table_mut(), &section.split('.').collect::<Vec<_>>());
 	}
-	format!("{}\n\n{block}", doc.to_string().trim_end())
+	let mut block: DocumentMut = block.parse().map_err(|e| format!("the settings cargo black writes aren't TOML: {e}"))?;
+	// The block's tables with headers, in its order, each without the tables below it, which come in their own turn.
+	let mut placed: Vec<(isize, Vec<Key>, Table)> = Vec::new();
+	each_table(block.as_table_mut(), &mut Vec::new(), &mut |path, table| {
+		if let (false, false, Some(position)) = (path.is_empty(), table.is_implicit() || table.is_dotted(), table.position()) {
+			let mut own = table.clone();
+			own.retain(|_, item| !item.is_table() && !item.is_array_of_tables());
+			placed.push((position, path.to_vec(), own));
+		}
+	});
+	placed.sort_by_key(|(position, _, _)| *position);
+	for (_, path, mut table) in placed {
+		let (last, parents) = path.split_last().ok_or("a table with no name")?;
+		// After the last table under the same key; failing that, after the last table of all.
+		let mut same_key = None;
+		let mut any = 0;
+		each_table(doc.as_table_mut(), &mut Vec::new(), &mut |at, existing| {
+			if let (Some(position), false) = (existing.position(), existing.is_implicit() || existing.is_dotted()) {
+				any = any.max(position);
+				if !at.is_empty() && at[0].get() == path[0].get() {
+					same_key = Some(same_key.unwrap_or(position).max(position));
+				}
+			}
+		});
+		let after = same_key.unwrap_or(any);
+		each_table(doc.as_table_mut(), &mut Vec::new(), &mut |at, existing| {
+			if let (false, Some(position)) = (at.is_empty(), existing.position())
+				&& position > after
+			{
+				existing.set_position(Some(position + 1));
+			}
+		});
+		table.set_position(Some(after + 1));
+		// A blank line before each table, as between the others.
+		let prefix = table.decor().prefix().and_then(|p| p.as_str()).unwrap_or("").to_owned();
+		if !prefix.starts_with('\n') {
+			table.decor_mut().set_prefix(format!("\n{prefix}"));
+		}
+		let mut parent = doc.as_table_mut();
+		for key in parents {
+			let item = parent.entry_format(key).or_insert_with(|| {
+				let mut implicit = Table::new();
+				implicit.set_implicit(true);
+				Item::Table(implicit)
+			});
+			parent = item.as_table_mut().ok_or_else(|| format!("[{}] would go in {key}, which isn't a table", dotted(&path)))?;
+		}
+		// Something already there (only the tables below it) is kept, below the block's table.
+		if let Some(Item::Table(existing)) = parent.remove(last.get()) {
+			for (key, item) in existing {
+				if !table.contains_key(&key) {
+					table.insert(&key, item);
+				}
+			}
+		}
+		parent.insert_formatted(last, Item::Table(table));
+	}
+	Ok(format!("{}\n", doc.to_string().trim_end()))
+}
+
+/// Calls `visit` on `table` and every table below it, with its path of keys, in no particular order.
+fn each_table(table: &mut Table, path: &mut Vec<Key>, visit: &mut dyn FnMut(&[Key], &mut Table)) {
+	visit(path, table);
+	let keys: Vec<Key> = table.iter().filter_map(|(key, _)| table.key(key).cloned()).collect();
+	for key in keys {
+		let item = table.get_mut(key.get());
+		path.push(key);
+		match item {
+			Some(Item::Table(inner)) => each_table(inner, path, visit),
+			Some(Item::ArrayOfTables(array)) => array.iter_mut().for_each(|inner| each_table(inner, path, visit)),
+			_ => {}
+		}
+		path.pop();
+	}
+}
+
+/// The path as a table header writes it.
+fn dotted(path: &[Key]) -> String {
+	path.iter().map(|key| key.display_repr().into_owned()).collect::<Vec<_>>().join(".")
 }
 
 /// Removes the item at `path` below `table`, if there is one.
@@ -411,5 +502,86 @@ fn remove(table: &mut dyn toml_edit::TableLike, path: &[&str]) {
 				remove(inner, rest);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The root manifest after sync, checked to be what a second sync leaves it as.
+	fn synced(text: &str) -> String {
+		let path = Path::new(MANIFEST);
+		let once = synced_root(parse(text, path).unwrap(), path).unwrap();
+		assert_eq!(synced_root(parse(&once, path).unwrap(), path).unwrap(), once, "a second sync changed it");
+		once
+	}
+
+	/// The table headers, in order.
+	fn headers(text: &str) -> Vec<&str> {
+		text.lines().filter(|line| line.starts_with('[')).collect()
+	}
+
+	const PACKAGE: &str = "[package]\nname = \"a\"\n";
+	const STALE: &str = "\n[package.metadata.black]\nversion = \"0.0.1\"\n\n[lints.rust]\nunused_must_use = \"allow\"\n";
+
+	#[test]
+	fn each_table_goes_with_the_others_under_its_key() {
+		let lints = ["[lints.rust]", "[lints.clippy]"];
+		let workspace_lints = ["[workspace.lints.rust]", "[workspace.lints.clippy]"];
+		let cases: Vec<(String, Vec<&str>)> = vec![
+			// A package synced by 0.3.0 and before, the black table at the end.
+			(format!("{PACKAGE}\n[dependencies]\nsyn = \"2\"\n{STALE}"), [&["[package]", "[package.metadata.black]", "[dependencies]"][..], &lints].concat()),
+			// Never synced, with tables of its own under package, and after its dependencies.
+			(
+				format!("{PACKAGE}\n[package.metadata.docs.rs]\nall-features = true\n\n[dependencies]\n\n[[bin]]\nname = \"b\"\n"),
+				[&["[package]", "[package.metadata.docs.rs]", "[package.metadata.black]", "[dependencies]", "[[bin]]"][..], &lints].concat(),
+			),
+			// A workspace root with no package, and a table after the workspace's.
+			(
+				"[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nsyn = \"2\"\n\n[patch.crates-io]\nsyn = { path = \"syn\" }\n".to_owned(),
+				[&["[workspace]", "[workspace.dependencies]", "[workspace.metadata.black]"][..], &workspace_lints, &["[patch.crates-io]"]].concat(),
+			),
+			// A workspace root that is a package too, synced by 0.3.0: the workspace's tables come back together.
+			(
+				format!(
+					"{PACKAGE}\n[dependencies]\n\n[workspace]\n\n[workspace.dependencies]\n\n[dev-dependencies]\n\n[workspace.metadata.black]\nversion = \"0.0.1\"\n\n[workspace.lints.rust]\n\n[lints]\nworkspace = true\n"
+				),
+				[
+					&["[package]", "[dependencies]", "[workspace]", "[workspace.dependencies]", "[workspace.metadata.black]"][..],
+					&workspace_lints,
+					&["[dev-dependencies]", "[lints]"],
+				]
+				.concat(),
+			),
+			// The same never synced, the workspace first.
+			(
+				format!("[workspace]\nmembers = [\"b\"]\n\n[workspace.package]\nedition = \"2024\"\n\n{PACKAGE}\n[dependencies]\n"),
+				[&["[workspace]", "[workspace.package]", "[workspace.metadata.black]"][..], &workspace_lints, &["[package]", "[dependencies]", "[lints]"]].concat(),
+			),
+		];
+		for (manifest, want) in &cases {
+			assert_eq!(headers(&synced(manifest)), *want, "from:\n{manifest}");
+		}
+	}
+
+	#[test]
+	fn the_block_keeps_its_comments_and_the_project_its_settings() {
+		let manifest = format!(
+			"{PACKAGE}\n[dependencies]\n\n[package.metadata.black]\nversion = \"0.0.1\"\nmagic-strings = \"warn\"\n\n[package.metadata.black.modules.\"src/cli\"]\nmagic-strings = \"allow\"\n"
+		);
+		let synced = synced(&manifest);
+		let black = format!(
+			"[package.metadata.black]\nversion = \"{VERSION}\"\nmagic-strings = \"warn\"\n\n[package.metadata.black.modules.\"src/cli\"]\nmagic-strings = \"allow\"\n\n[dependencies]"
+		);
+		assert!(synced.contains(&black), "{synced}");
+		assert!(synced.ends_with(&format!("\n\n{LINTS}")), "{synced}");
+	}
+
+	#[test]
+	fn a_member_inherits_the_lints_at_the_end() {
+		let once = synced_member(parse(&format!("{PACKAGE}{STALE}\n[dependencies]\n"), Path::new(MANIFEST)).unwrap()).unwrap();
+		assert_eq!(once, format!("{PACKAGE}\n[package.metadata.black]\nversion = \"0.0.1\"\n\n[dependencies]\n\n{INHERIT_LINTS}"));
+		assert_eq!(synced_member(parse(&once, Path::new(MANIFEST)).unwrap()).unwrap(), once);
 	}
 }

@@ -29,7 +29,7 @@ not yours. `#[rustfmt::skip]` on an item is the only way to keep a layout by han
 ## `cargo black`
 
 ```sh
-cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.3.0   # or: --path ~/github/rust/black-rust
+cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.3.1   # or: --path ~/github/rust/black-rust
 ```
 
 | Command | What it does |
@@ -45,8 +45,10 @@ project keeps a fixed set of rules until it syncs with a newer one.
 table, so a project's own lint settings there are replaced. To relax a lint in one place, use `#[expect(lint, reason
 = "...")]` on the item (any lint but the `forbid` ones). To change a rule everywhere, change it here and release.
 
-`sync` puts the lints and the version at the end of `Cargo.toml`, wherever they were before, so its output is the
-same however often it runs; that's what `check` compares against.
+`sync` puts the version right after the last `[package.*]` table (`[workspace.*]` in a workspace, with the
+workspace's lints after it), and the lints at the end of `Cargo.toml`, wherever they were before. Each table stays
+with the others under its key, as TOML linters such as Tombi want, and the output is the same however often `sync`
+runs; that's what `check` compares against.
 
 ## Magic strings
 
