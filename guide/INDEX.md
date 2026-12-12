@@ -25,8 +25,9 @@ A rule with no file here applies as written.
 | [conventions/errors/messages-for-callers](conventions/errors/messages-for-callers.md) | `ErrorCode` enum |
 | [correctness/errors/nothing-half-done](correctness/errors/nothing-half-done.md) | write a temporary file, then `fs::rename` |
 | [correctness/values/monotonic-time](correctness/values/monotonic-time.md) | `Instant`, not `SystemTime` |
-| [correctness/testing/self-contained](correctness/testing/self-contained.md) | no `thread::sleep`, tests run in parallel, `set_var` |
+| [conventions/testing/self-contained](conventions/testing/self-contained.md) | no `thread::sleep`, tests run in parallel, `set_var` |
 | [conventions/testing/pseudos](conventions/testing/pseudos.md) | a pseudo behind a trait |
+| [conventions/testing/promises](conventions/testing/promises.md) | a `#[cfg(test)]` child module sees private items; assert through the API anyway |
 
 ## Tools that hold the line
 
