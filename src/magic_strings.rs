@@ -1,16 +1,20 @@
 //! The magic-string check (black conventions/values/magic-strings): a string value that appears in more than one literal of a
-//! package's non-test code should be named, so `check` reports every such value.
+//! package's non-test code should be named, and named once, so `check` reports every such value.
 //!
 //! Values match only when they are identical: same characters, same case, nothing trimmed. "orderId" matches
 //! "orderId" and nothing else: not "orderid", not "orderIdList". Escapes are resolved first, so
-//! `"\x41"` and `"A"` are the same value, as are a raw and a plain literal with the same contents.
+//! `"\x41"` and `"A"` are the same value, as are a raw and a plain literal with the same contents. A byte string (`b"tree"`)
+//! is checked by the same rules, and never matches a string: one can't stand where the other does.
 //!
 //! A value written twice is an error, wherever the two literals sit. Each literal is one of three kinds, which matter to
 //! the settings. An *argument* is passed straight to a function, method or macro (`get("id")`, `.args(["--all"])`): a
 //! value with an argument among its literals gets the package's `magic-strings` level. A *definition* is inside a
-//! `const` or `static`: a value whose literals are all definitions is two names that happen to share a spelling, and
-//! isn't reported. Everything else (assignments, returns, comparisons, match arms, and a literal in a constructor such
+//! `const` or `static`: a value whose literals are all definitions, each under a name of its own, is two names that happen
+//! to share a spelling, and isn't reported. Everything else (assignments, returns, comparisons, match arms, and a literal in a constructor such
 //! as `Some("x")`) is *elsewhere*, and a value with no argument gets the `magic-strings-elsewhere` level.
+//!
+//! The same name defined twice with the same value is one concept defined twice, and is reported apart from the value's
+//! literals, at the `magic-strings-elsewhere` level: see [`repeated_constants`].
 //!
 //! Not counted at all: values with no letter (`", "`, `"\n"`, `"404"`); values with whitespace in them, unless
 //! `magic-strings-whitespace` is true; messages (the format string of `format!`, `println!`, `panic!`, `write!`, the
@@ -21,15 +25,53 @@
 //! (a line of the opening comment that starts with `@generated`); and test code (`tests/`, `benches/`, `examples/`, and
 //! items marked `#[test]` or `#[cfg(test)]`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use syn::visit::{self, Visit};
 
 mod message_params;
 
+use crate::sources::{BIN_DIR, BUILD_SCRIPT, Source, impl_item_attrs, is_test, item_attrs};
 use message_params::MessageParams;
+
+/// What a literal stands for, its escapes resolved. A string and a byte string are never the same value.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Value {
+	Text(String),
+	Bytes(Vec<u8>),
+}
+
+impl Value {
+	/// The value of a string or byte string literal; none for any other.
+	fn of(literal: &syn::Lit) -> Option<Self> {
+		match literal {
+			syn::Lit::Str(s) => Some(Self::Text(s.value())),
+			syn::Lit::ByteStr(s) => Some(Self::Bytes(s.value())),
+			_ => None,
+		}
+	}
+
+	/// The value as text, to look for letters and whitespace in: bytes that aren't UTF-8 are neither.
+	fn text(&self) -> Cow<'_, str> {
+		match self {
+			Self::Text(s) => Cow::Borrowed(s),
+			Self::Bytes(b) => String::from_utf8_lossy(b),
+		}
+	}
+}
+
+/// As a literal: `"tree"`, or `b"tree"`.
+impl fmt::Display for Value {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Text(s) => write!(f, "{s:?}"),
+			Self::Bytes(b) => write!(f, "b\"{}\"", b.escape_ascii()),
+		}
+	}
+}
 
 /// How severe a finding is, least severe first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -69,7 +111,7 @@ pub enum Proximity {
 	File,
 	/// One module below the crate root and the modules inside it (`cli` and `cli::log`), or the root module's own code.
 	Module,
-	/// The whole crate: no value is reported.
+	/// The whole crate: only what a constant is part of is reported.
 	Crate,
 }
 
@@ -217,6 +259,7 @@ pub enum Kind {
 }
 
 /// Where a literal is: its file, its 1-based line and column, its kind, and what it is in.
+#[derive(Clone)]
 pub struct Place {
 	pub file: PathBuf,
 	pub line: usize,
@@ -234,6 +277,8 @@ pub struct Place {
 	public: bool,
 	/// For a definition, whether its constant is a name for this string: its whole value is the literal.
 	named: bool,
+	/// For a definition that is a name for this string, that name, unless a trait chose it.
+	name: Option<String>,
 	/// The binary the file is the root of (`src/main.rs`, `src/bin/*.rs`, `build.rs`), each a crate of its own; none for
 	/// the library.
 	binary: Option<PathBuf>,
@@ -258,31 +303,18 @@ impl Finding {
 	}
 }
 
-/// Every value to report in the package's non-test code, sorted by value.
-pub fn findings(package_dir: &Path, policy: &Policy) -> Result<BTreeMap<String, Finding>, String> {
-	let mut files = Vec::new();
-	collect_files(package_dir, true, &mut files)?;
-	files.sort();
-	let mut parsed = Vec::new();
-	// `#[cfg(test)] mod tests;` keeps its code in another file, which the walk finds like any other.
-	let mut test_modules = Vec::new();
-	for file in files {
-		let text = crate::read(&file)?;
-		if is_generated(&text) {
-			continue;
-		}
-		let syntax = syn::parse_file(&text).map_err(|e| format!("parsing {} for the magic-string check: {e}", file.display()))?;
-		out_of_line_tests(&syntax.items, &module_dir(&file), file.parent().unwrap_or(Path::new("")), &mut test_modules);
-		parsed.push((file, syntax));
-	}
-	parsed.retain(|(file, _)| !test_modules.iter().any(|m| file.starts_with(m)));
-	Ok(findings_in(package_dir, &parsed, policy))
+/// What to report in a package.
+pub struct Findings {
+	/// The values written twice.
+	pub values: BTreeMap<Value, Finding>,
+	/// The constants defined twice, by value and name.
+	pub constants: BTreeMap<(Value, String), Finding>,
 }
 
-/// Every value to report in these parsed files, sorted by value.
-fn findings_in(package_dir: &Path, parsed: &[(PathBuf, syn::File)], policy: &Policy) -> BTreeMap<String, Finding> {
+/// What to report in the package's non-test code.
+pub fn findings(package_dir: &Path, parsed: &[Source], policy: &Policy) -> Findings {
 	let messages = MessageParams::of(&parsed.iter().map(|(_, syntax)| syntax).collect::<Vec<_>>());
-	let mut seen: BTreeMap<String, Vec<Place>> = BTreeMap::new();
+	let mut seen: BTreeMap<Value, Vec<Place>> = BTreeMap::new();
 	let mut counters = Counters::default();
 	for (file, syntax) in parsed {
 		let module = module_of(package_dir, file);
@@ -297,13 +329,12 @@ fn findings_in(package_dir: &Path, parsed: &[(PathBuf, syn::File)], policy: &Pol
 			module,
 			settings,
 			seen: &mut seen,
-			in_definition: false,
-			public_definition: false,
-			named_definition: false,
+			definition: None,
 			binary,
 			nested: false,
 			messages: &messages,
 			owner: None,
+			in_trait_impl: false,
 			scope: 0,
 			unit: 0,
 			join_next: false,
@@ -311,10 +342,41 @@ fn findings_in(package_dir: &Path, parsed: &[(PathBuf, syn::File)], policy: &Pol
 		};
 		finder.in_scope(|f| f.visit_file(syntax));
 	}
-	seen.into_iter().filter_map(|(value, places)| finding(places).map(|f| (value, f))).collect()
+	let mut found = Findings { values: BTreeMap::new(), constants: BTreeMap::new() };
+	for (value, places) in seen {
+		for (name, finding) in repeated_constants(&places) {
+			found.constants.insert((value.clone(), name), finding);
+		}
+		if let Some(finding) = finding(places) {
+			found.values.insert(value, finding);
+		}
+	}
+	found
 }
 
-/// What to report of a value's literals, if anything: a value written twice, unless every literal is a definition, or
+/// The constants among a value's literals that are defined more than once under one name: one concept with several
+/// definitions, wherever they are and whoever can see them. Constants are never close, so no proximity excuses them, and
+/// never arguments, so they take the most severe of their modules' elsewhere levels.
+fn repeated_constants(places: &[Place]) -> Vec<(String, Finding)> {
+	let mut by_name: BTreeMap<&str, Vec<&Place>> = BTreeMap::new();
+	for place in places {
+		if let Some(name) = &place.name {
+			by_name.entry(name).or_default().push(place);
+		}
+	}
+	by_name
+		.into_iter()
+		.filter(|(_, defined)| defined.len() > 1)
+		.filter_map(|(name, defined)| {
+			let level = defined.iter().map(|p| p.settings.elsewhere).max()?;
+			let places = defined.into_iter().cloned().collect();
+			(level != Level::Allow).then(|| (name.to_owned(), Finding { places, level, as_argument: false }))
+		})
+		.collect()
+}
+
+/// What to report of a value's literals, if anything: a value written twice, unless every literal is a definition (see
+/// [`repeated_constants`] for those), or
 /// the package has set a proximity and they are all within it. A value across modules takes the most severe of their
 /// levels and the narrowest of their proximities.
 fn finding(places: Vec<Place>) -> Option<Finding> {
@@ -372,86 +434,6 @@ fn is_public(vis: &syn::Visibility) -> bool {
 struct Counters {
 	scopes: usize,
 	units: usize,
-}
-
-/// Files that are modules' roots, so their `mod x;` is a sibling `x.rs` rather than one in a directory named after them.
-const ROOT_FILES: [&str; 4] = ["lib.rs", "main.rs", "mod.rs", BUILD_SCRIPT];
-/// A package's build script, at its root: a binary of its own.
-const BUILD_SCRIPT: &str = "build.rs";
-/// The directory of binaries, each a crate root of its own.
-const BIN_DIR: &str = "bin";
-
-/// The directory where `mod x;` in the file looks for `x.rs` and `x/`.
-fn module_dir(file: &Path) -> PathBuf {
-	let parent = file.parent().unwrap_or(Path::new(""));
-	let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-	if ROOT_FILES.contains(&name) || parent.file_name().is_some_and(|d| d == BIN_DIR) {
-		parent.to_path_buf()
-	} else {
-		parent.join(file.file_stem().unwrap_or_default())
-	}
-}
-
-/// The files and directories of the out-of-line modules marked as test code among `items`, a module whose files are
-/// looked for in `dir`: `x.rs` and `x/` for `mod x;`, or the `#[path]` it names, which is relative to `file_dir`, the
-/// directory of the file that declares it.
-fn out_of_line_tests(items: &[syn::Item], dir: &Path, file_dir: &Path, out: &mut Vec<PathBuf>) {
-	for item in items {
-		let syn::Item::Mod(module) = item else { continue };
-		let name = module.ident.to_string();
-		match &module.content {
-			Some((_, inner)) => out_of_line_tests(inner, &dir.join(&name), file_dir, out),
-			None if is_test(&module.attrs) => match path_attribute(&module.attrs) {
-				Some(path) => out.push(file_dir.join(path)),
-				None => out.extend([dir.join(format!("{name}.rs")), dir.join(&name)]),
-			},
-			None => {}
-		}
-	}
-}
-
-/// `#[path = "..."]`'s value.
-fn path_attribute(attrs: &[syn::Attribute]) -> Option<String> {
-	attrs.iter().find(|a| a.path().is_ident("path")).and_then(|a| match &a.meta {
-		syn::Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }), .. }) => Some(s.value()),
-		_ => None,
-	})
-}
-
-/// Whether a line of the comments that open the file starts with `@generated`, the marker code generators write
-/// (`// @generated by prost`). Only at the start, so a comment that merely mentions it doesn't count.
-fn is_generated(text: &str) -> bool {
-	text
-		.lines()
-		.map(str::trim_start)
-		.take_while(|line| line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') || line.starts_with("#!"))
-		.any(|line| line.trim_start_matches(['/', '*', '!', ' ', '\t']).starts_with("@generated"))
-}
-
-/// Directories that hold test code, or no code: never searched.
-const SKIPPED_DIRS: [&str; 4] = ["target", "tests", "benches", "examples"];
-
-/// The package's .rs files, leaving out test code and any package nested inside it, which is checked on its own.
-fn collect_files(dir: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
-	if !is_root && dir.join(crate::MANIFEST).exists() {
-		return Ok(());
-	}
-	let listing = |e: std::io::Error| format!("listing {}: {e}", dir.display());
-	for entry in fs::read_dir(dir).map_err(listing)? {
-		let entry = entry.map_err(listing)?;
-		let path = entry.path();
-		let name = entry.file_name();
-		let name = name.to_string_lossy();
-		let kind = entry.file_type().map_err(listing)?;
-		if kind.is_dir() {
-			if !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_ref()) {
-				collect_files(&path, false, out)?;
-			}
-		} else if kind.is_file() && name.ends_with(".rs") {
-			out.push(path);
-		}
-	}
-	Ok(())
 }
 
 /// Methods whose string arguments are messages for people.
@@ -545,18 +527,25 @@ fn message_of(macro_name: &str) -> Option<Message> {
 	}
 }
 
+/// The `const` or `static` a literal is in.
+#[derive(Clone)]
+struct Definition {
+	/// Whether code outside its module can name it (`pub`, `pub(crate)` and the like).
+	public: bool,
+	/// Whether its whole value is one string literal, so it is a name for that string (an entry in a table isn't).
+	named: bool,
+	/// Its name, if it is a name for the string that its author chose: a trait chooses its constants' names, and `_` is none.
+	name: Option<String>,
+}
+
 struct Finder<'a> {
 	file: &'a Path,
 	/// The module the file is, and its settings.
 	module: Vec<String>,
 	settings: Resolved,
-	seen: &'a mut BTreeMap<String, Vec<Place>>,
-	/// Inside a `const` or `static`, where every literal is a definition.
-	in_definition: bool,
-	/// Whether that constant can be named outside its module (`pub`, `pub(crate)` and the like).
-	public_definition: bool,
-	/// Whether that constant's whole value is one string literal: a name for that string.
-	named_definition: bool,
+	seen: &'a mut BTreeMap<Value, Vec<Place>>,
+	/// The `const` or `static` being visited, where every literal is a definition.
+	definition: Option<Definition>,
 	/// The binary the file is the root of, if it is one.
 	binary: Option<PathBuf>,
 	/// Inside a statement that isn't itself an `if` or a `match`: a branch there is part of that statement, not a unit.
@@ -565,6 +554,8 @@ struct Finder<'a> {
 	messages: &'a MessageParams,
 	/// The type of the `impl` being visited, which `Self` stands for.
 	owner: Option<String>,
+	/// Whether that `impl` is of a trait, which names its constants.
+	in_trait_impl: bool,
 	/// The function (or other item) being visited.
 	scope: usize,
 	/// The statement or branch being visited.
@@ -592,11 +583,14 @@ impl Finder<'_> {
 		(self.unit, self.join_next) = outer;
 	}
 
-	fn record(&mut self, value: String, span: proc_macro2::Span, kind: Kind) {
-		if !has_letter(&value) || (!self.settings.whitespace && value.chars().any(char::is_whitespace)) {
+	/// Counts a literal, if it is a string or a byte string and its value is one that is checked.
+	fn record(&mut self, literal: &syn::Lit, span: proc_macro2::Span, kind: Kind) {
+		let Some(value) = Value::of(literal) else { return };
+		let text = value.text();
+		if !has_letter(&text) || (!self.settings.whitespace && text.chars().any(char::is_whitespace)) {
 			return;
 		}
-		let kind = if self.in_definition { Kind::Definition } else { kind };
+		let kind = if self.definition.is_some() { Kind::Definition } else { kind };
 		let start = span.start();
 		let place = Place {
 			file: self.file.to_owned(),
@@ -607,18 +601,20 @@ impl Finder<'_> {
 			unit: self.unit,
 			module: self.module.clone(),
 			settings: self.settings,
-			public: self.in_definition && self.public_definition,
-			named: self.in_definition && self.named_definition,
+			public: self.definition.as_ref().is_some_and(|d| d.public),
+			named: self.definition.as_ref().is_some_and(|d| d.named),
+			name: self.definition.as_ref().and_then(|d| d.name.clone()),
 			binary: self.binary.clone(),
 		};
 		self.seen.entry(value).or_default().push(place);
 	}
 
-	/// An expression passed to a call: a string literal in it is an argument, also inside `&`, `( )`, `[ ]` and tuples.
+	/// An expression passed to a call: a string literal in it is an argument, also inside `&`, `*`, `( )`, `[ ]` and tuples.
 	fn argument(&mut self, expr: &syn::Expr) {
 		match expr {
-			syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => self.record(s.value(), s.span(), Kind::Argument),
+			syn::Expr::Lit(literal) => self.record(&literal.lit, literal.lit.span(), Kind::Argument),
 			syn::Expr::Reference(r) => self.argument(&r.expr),
+			syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Deref(_), expr, .. }) => self.argument(expr),
 			syn::Expr::Paren(p) => self.argument(&p.expr),
 			syn::Expr::Array(a) => a.elems.iter().for_each(|e| self.argument(e)),
 			syn::Expr::Tuple(t) => t.elems.iter().for_each(|e| self.argument(e)),
@@ -626,13 +622,13 @@ impl Finder<'_> {
 		}
 	}
 
-	/// Visit a constant or static: `public` if code outside its module can name it, `named` if its whole value is one
-	/// string literal, so it is a name for that string (an entry in a table isn't).
-	fn in_definition(&mut self, public: bool, named: bool, visit: impl FnOnce(&mut Self)) {
-		let outer = (self.in_definition, self.public_definition, self.named_definition);
-		(self.in_definition, self.public_definition, self.named_definition) = (true, public, named);
+	/// Visit a constant or static. `name` is none if a trait chose it.
+	fn in_definition(&mut self, public: bool, name: Option<&syn::Ident>, value: Option<&syn::Expr>, visit: impl FnOnce(&mut Self)) {
+		let named = value.is_some_and(is_str_literal);
+		let name = name.filter(|_| named).map(ToString::to_string).filter(|name| name != "_");
+		let outer = self.definition.replace(Definition { public, named, name });
 		visit(self);
-		(self.in_definition, self.public_definition, self.named_definition) = outer;
+		self.definition = outer;
 	}
 
 	/// Every string literal among a macro's tokens, as `kind`.
@@ -641,9 +637,7 @@ impl Finder<'_> {
 			match token {
 				proc_macro2::TokenTree::Literal(literal) => {
 					let span = literal.span();
-					if let syn::Lit::Str(s) = syn::Lit::new(literal) {
-						self.record(s.value(), span, kind);
-					}
+					self.record(&syn::Lit::new(literal), span, kind);
 				}
 				proc_macro2::TokenTree::Group(group) => self.macro_tokens(group.stream(), kind),
 				proc_macro2::TokenTree::Ident(_) | proc_macro2::TokenTree::Punct(_) => {}
@@ -664,12 +658,13 @@ fn split_arguments(tokens: proc_macro2::TokenStream) -> Vec<proc_macro2::TokenSt
 	arguments
 }
 
-/// Whether an argument is a string literal, also behind `&` or `( )`. Only one of those, passed straight to a message
+/// Whether an expression is a string or byte string literal, also behind `&`, `*` (`*b"PACK"` is an array) or `( )`. Only one of those, passed straight to a message
 /// parameter, is a label: anything else there (a map, a call) still holds values of its own.
 fn is_str_literal(expr: &syn::Expr) -> bool {
 	match expr {
-		syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(_), .. }) => true,
+		syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(_) | syn::Lit::ByteStr(_), .. }) => true,
 		syn::Expr::Reference(r) => is_str_literal(&r.expr),
+		syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Deref(_), expr, .. }) => is_str_literal(expr),
 		syn::Expr::Paren(p) => is_str_literal(&p.expr),
 		_ => false,
 	}
@@ -689,6 +684,7 @@ fn macro_arguments(mac: &syn::Macro) -> (String, Vec<proc_macro2::TokenStream>, 
 	(name, arguments, counted)
 }
 
+/// Whether an argument is one string literal, as a macro's message is. A byte string can't be one.
 fn is_lone_string(argument: &proc_macro2::TokenStream) -> bool {
 	let mut tokens = argument.clone().into_iter();
 	matches!((tokens.next(), tokens.next()), (Some(proc_macro2::TokenTree::Literal(l)), None) if matches!(syn::Lit::new(l.clone()), syn::Lit::Str(_)))
@@ -697,8 +693,8 @@ fn is_lone_string(argument: &proc_macro2::TokenStream) -> bool {
 impl<'ast> Visit<'ast> for Finder<'_> {
 	fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
-	fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
-		self.record(s.value(), s.span(), Kind::Elsewhere);
+	fn visit_lit(&mut self, literal: &'ast syn::Lit) {
+		self.record(literal, literal.span(), Kind::Elsewhere);
 	}
 
 	fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
@@ -748,13 +744,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 	}
 
 	fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-		let outer = self.owner.take();
+		let outer = (self.owner.take(), std::mem::replace(&mut self.in_trait_impl, item.trait_.is_some()));
 		self.owner = match &*item.self_ty {
 			syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
 			_ => None,
 		};
 		visit::visit_item_impl(self, item);
-		self.owner = outer;
+		(self.owner, self.in_trait_impl) = outer;
 	}
 
 	// Statements and branches, for the "statement" proximity. A branch's head (a match arm's pattern and guard, an `if`'s
@@ -812,19 +808,20 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 	fn visit_abi(&mut self, _: &'ast syn::Abi) {}
 
 	fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-		self.in_definition(is_public(&item.vis), is_str_literal(&item.expr), |f| visit::visit_item_const(f, item));
+		self.in_definition(is_public(&item.vis), Some(&item.ident), Some(&item.expr), |f| visit::visit_item_const(f, item));
 	}
 
 	fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-		self.in_definition(is_public(&item.vis), is_str_literal(&item.expr), |f| visit::visit_item_static(f, item));
+		self.in_definition(is_public(&item.vis), Some(&item.ident), Some(&item.expr), |f| visit::visit_item_static(f, item));
 	}
 
 	fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-		self.in_definition(is_public(&item.vis), is_str_literal(&item.expr), |f| visit::visit_impl_item_const(f, item));
+		let name = (!self.in_trait_impl).then_some(&item.ident);
+		self.in_definition(is_public(&item.vis), name, Some(&item.expr), |f| visit::visit_impl_item_const(f, item));
 	}
 
 	fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
-		self.in_definition(true, item.default.as_ref().is_some_and(|(_, e)| is_str_literal(e)), |f| visit::visit_trait_item_const(f, item));
+		self.in_definition(true, None, item.default.as_ref().map(|(_, value)| value), |f| visit::visit_trait_item_const(f, item));
 	}
 
 	fn visit_item(&mut self, item: &'ast syn::Item) {
@@ -843,72 +840,43 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 	}
 
 	fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-		let attrs: &[syn::Attribute] = match item {
-			syn::ImplItem::Const(i) => &i.attrs,
-			syn::ImplItem::Fn(i) => &i.attrs,
-			syn::ImplItem::Type(i) => &i.attrs,
-			syn::ImplItem::Macro(i) => &i.attrs,
-			_ => &[],
-		};
-		if !is_test(attrs) {
+		if !is_test(impl_item_attrs(item)) {
 			self.in_scope(|f| visit::visit_impl_item(f, item));
 		}
 	}
-}
-
-fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
-	match item {
-		syn::Item::Const(i) => &i.attrs,
-		syn::Item::Enum(i) => &i.attrs,
-		syn::Item::ExternCrate(i) => &i.attrs,
-		syn::Item::Fn(i) => &i.attrs,
-		syn::Item::ForeignMod(i) => &i.attrs,
-		syn::Item::Impl(i) => &i.attrs,
-		syn::Item::Macro(i) => &i.attrs,
-		syn::Item::Mod(i) => &i.attrs,
-		syn::Item::Static(i) => &i.attrs,
-		syn::Item::Struct(i) => &i.attrs,
-		syn::Item::Trait(i) => &i.attrs,
-		syn::Item::TraitAlias(i) => &i.attrs,
-		syn::Item::Type(i) => &i.attrs,
-		syn::Item::Union(i) => &i.attrs,
-		syn::Item::Use(i) => &i.attrs,
-		_ => &[],
-	}
-}
-
-const TEST: &str = "test";
-
-/// `#[test]`, or a `#[cfg(...)]` that mentions `test`: `cfg(test)`, `cfg(all(test, unix))` and so on.
-fn is_test(attrs: &[syn::Attribute]) -> bool {
-	attrs.iter().any(|attr| {
-		let path = attr.path();
-		path.is_ident(TEST) || (path.is_ident("cfg") && mentions_test(attr.meta.require_list().map(|l| l.tokens.clone()).unwrap_or_default()))
-	})
-}
-
-fn mentions_test(tokens: proc_macro2::TokenStream) -> bool {
-	tokens.into_iter().any(|token| match token {
-		proc_macro2::TokenTree::Ident(ident) => ident == TEST,
-		proc_macro2::TokenTree::Group(group) => mentions_test(group.stream()),
-		proc_macro2::TokenTree::Literal(_) | proc_macro2::TokenTree::Punct(_) => false,
-	})
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 
-	/// The findings in these files, each given as its path in the package and its source, by these settings.
-	fn check_with(files: &[(&str, &str)], package: Settings, modules: Vec<(&str, Settings)>) -> BTreeMap<String, Finding> {
-		let parsed: Vec<(PathBuf, syn::File)> = files.iter().map(|(path, text)| (PathBuf::from(path), syn::parse_file(text).unwrap())).collect();
+	fn findings_with(files: &[(&str, &str)], package: Settings, modules: Vec<(&str, Settings)>) -> Findings {
+		let parsed: Vec<Source> = files.iter().map(|(path, text)| (PathBuf::from(path), syn::parse_file(text).unwrap())).collect();
 		let policy = Policy::new(package, modules.into_iter().map(|(path, s)| (path.to_owned(), s)).collect());
-		findings_in(Path::new(""), &parsed, &policy)
+		findings(Path::new(""), &parsed, &policy)
 	}
 
-	/// The findings in these files, by the default settings.
+	/// The values reported in these files, each given as its path in the package and its source, by these settings. A
+	/// string is under its text, and a byte string as it is written, `b"..."`.
+	fn check_with(files: &[(&str, &str)], package: Settings, modules: Vec<(&str, Settings)>) -> BTreeMap<String, Finding> {
+		let values = findings_with(files, package, modules).values;
+		let name = |value: Value| if let Value::Text(text) = value { text } else { value.to_string() };
+		values.into_iter().map(|(value, finding)| (name(value), finding)).collect()
+	}
+
+	/// The values reported in these files, by the default settings.
 	fn check(files: &[(&str, &str)]) -> BTreeMap<String, Finding> {
 		check_with(files, Settings::default(), Vec::new())
+	}
+
+	/// The constants reported in these files, by these settings: each one's name and value, and how often it is defined.
+	fn constants_with(files: &[(&str, &str)], package: Settings, modules: Vec<(&str, Settings)>) -> Vec<(String, usize)> {
+		let constants = findings_with(files, package, modules).constants;
+		constants.into_iter().map(|((value, name), finding)| (format!("{name} = {value}"), finding.places.len())).collect()
+	}
+
+	fn constants(files: &[(&str, &str)]) -> Vec<(String, usize)> {
+		constants_with(files, Settings::default(), Vec::new())
 	}
 
 	fn at(proximity: Proximity) -> Settings {
@@ -1138,5 +1106,104 @@ mod tests {
 	fn an_entry_in_a_table_is_no_name_for_the_string() {
 		let files = [("src/etw.rs", "pub const NAMES: &[(&str, u32)] = &[(\"dns\", 1)];"), ("src/traffic.rs", "fn a() { write(\"dns\"); }")];
 		assert!(!check(&files).contains_key("dns"));
+	}
+
+	#[test]
+	fn a_constant_defined_twice_is_reported() {
+		let home = "const HOME: &str = \"HOME\";";
+		// Private to each file, and used only by name.
+		assert_eq!(constants(&[("src/a.rs", home), ("src/b.rs", home), ("src/c/d.rs", home)]), [("HOME = \"HOME\"".to_owned(), 3)]);
+		// A static, one in a function, and an inherent associated constant, as the same bytes spelled another way.
+		let forms = "static HOME: &str = r\"HOME\"; fn f() { const HOME: &str = \"\\x48OME\"; } impl S { pub const HOME: &str = \"HOME\"; }";
+		assert_eq!(constants(&[("src/a.rs", forms)]), [("HOME = \"HOME\"".to_owned(), 3)]);
+		// A value with no other literal isn't a repeated value too.
+		assert!(check(&[("src/a.rs", home), ("src/b.rs", home)]).is_empty());
+		// One literal that could use neither is no repeated value, and the constants are still reported.
+		let with_literal = [("src/a.rs", home), ("src/b.rs", home), ("src/c.rs", "fn f() { var(\"HOME\"); }")];
+		assert!(check(&with_literal).is_empty());
+		assert_eq!(constants(&with_literal), [("HOME = \"HOME\"".to_owned(), 2)]);
+	}
+
+	#[test]
+	fn constants_that_differ_in_name_or_value_are_not() {
+		let names = [("src/a.rs", "pub const METADATA: &str = \"metadata\";"), ("src/b.rs", "pub const TABLE: &str = \"metadata\";")];
+		assert!(constants(&names).is_empty() && check(&names).is_empty());
+		assert!(constants(&[("src/a.rs", "const NAME: &str = \"log\";"), ("src/b.rs", "const NAME: &str = \"diff\";")]).is_empty());
+		// Only a constant whose whole value is the string is a name for it, and `_` isn't one.
+		let table = "const FLAGS: &[&str] = &[\"--all\"];";
+		assert!(constants(&[("src/a.rs", table), ("src/b.rs", table)]).is_empty());
+		assert!(constants(&[("src/a.rs", "const _: &str = \"x\"; const _: &str = \"x\";")]).is_empty());
+	}
+
+	#[test]
+	fn a_constant_a_trait_names_is_not_counted() {
+		let text =
+			"trait Command { const NAME: &str = \"log\"; }\nimpl Command for A { const NAME: &str = \"log\"; }\nimpl Command for B { const NAME: &str = \"log\"; }";
+		assert!(constants(&[("src/a.rs", text)]).is_empty());
+		// One defined by a function inside such an impl is its author's.
+		let inner = "impl Command for A { fn run() { const KEY: &str = \"log\"; } fn stop() { const KEY: &str = \"log\"; } }";
+		assert_eq!(constants(&[("src/a.rs", inner)]).len(), 1);
+	}
+
+	#[test]
+	fn repeated_constants_keep_the_exemptions() {
+		for value in ["\", \"", "\"two words\"", "b\"\\0\""] {
+			let text = format!("const X: &str = {value};");
+			assert!(constants(&[("src/a.rs", &text), ("src/b.rs", &text)]).is_empty(), "{value}");
+		}
+		let test = "const HOME: &str = \"HOME\"; #[cfg(test)] mod tests { const HOME: &str = \"HOME\"; }";
+		assert!(constants(&[("src/a.rs", test)]).is_empty());
+		let two = [("src/cli/a.rs", "const HOME: &str = \"HOME\";"), ("src/cli/b.rs", "const HOME: &str = \"HOME\";")];
+		let allow = Settings { level: Some(Level::Allow), ..Settings::default() };
+		assert!(constants_with(&two, Settings::default(), vec![("cli::a", allow)]).is_empty());
+	}
+
+	#[test]
+	fn repeated_constants_have_the_elsewhere_level_and_are_never_close() {
+		let two = [("src/a.rs", "fn f() { const HOME: &str = \"HOME\"; }\nfn g() { const HOME: &str = \"HOME\"; }")];
+		assert_eq!(constants_with(&two, at(Proximity::Crate), Vec::new()).len(), 1);
+		let level = |settings| findings_with(&two, settings, Vec::new()).constants.into_values().next().map(|f| f.level);
+		assert_eq!(level(Settings::default()), Some(Level::Deny));
+		assert_eq!(level(Settings { elsewhere: Some(Level::Warn), ..Settings::default() }), Some(Level::Warn));
+		assert_eq!(level(Settings { elsewhere: Some(Level::Allow), ..Settings::default() }), None);
+	}
+
+	#[test]
+	fn byte_strings_are_checked_like_strings() {
+		// Raw or escaped, passed on or compared.
+		let found = check(&[("src/a.rs", "fn a() { put(b\"tree\"); }\nfn b(k: &[u8]) -> bool { k == br\"tree\" }\nfn c() { put(*b\"\\x74ree\"); }")]);
+		let tree = &found["b\"tree\""];
+		assert!(tree.as_argument && tree.level == Level::Deny);
+		assert_eq!(tree.places.iter().filter(|p| p.kind == Kind::Argument).count(), 2);
+		// Beside a constant, as a slice or an array.
+		let named = [("src/a.rs", "pub const MAGIC: [u8; 4] = *b\"PACK\";"), ("src/b.rs", "fn a(k: &[u8]) -> bool { k == b\"PACK\" }")];
+		assert!(check(&named).contains_key("b\"PACK\""));
+		let twice = [("src/a.rs", "const MAGIC: &[u8; 4] = b\"PACK\";"), ("src/b.rs", "const MAGIC: [u8; 4] = *b\"PACK\";")];
+		assert_eq!(constants(&twice), [("MAGIC = b\"PACK\"".to_owned(), 2)]);
+		// In a macro's arguments.
+		assert!(check(&[("src/a.rs", "fn a() { f(vec![b\"tree\"]); }\nfn b() { assert_eq!(x, b\"tree\"); }")])["b\"tree\""].as_argument);
+		// With no letter, or with whitespace.
+		assert!(check(&[("src/a.rs", "fn a() { f(b\"\\0\"); f(b\"\\0\"); f(b\"tree \"); f(b\"tree \"); }")]).is_empty());
+	}
+
+	#[test]
+	fn a_byte_string_is_not_the_string_with_its_characters() {
+		assert!(check(&[("src/a.rs", "fn a() { f(\"tree\"); }\nfn b() { g(b\"tree\"); }")]).is_empty());
+		assert!(check(&[("src/a.rs", "pub const TREE: &str = \"tree\";\nfn b() { g(b\"tree\"); }")]).is_empty());
+		assert!(constants(&[("src/a.rs", "const TREE: &str = \"tree\";"), ("src/b.rs", "const TREE: &[u8] = b\"tree\";")]).is_empty());
+	}
+
+	#[test]
+	fn bytes_that_are_not_utf_8_match_only_themselves() {
+		let found = check(&[("src/a.rs", "fn a() { f(b\"\\xfftOc\"); }\nfn b() { g(b\"\\xfftOc\"); }\nfn c() { g(b\"\\xfetOc\"); }")]);
+		assert_eq!(found.keys().collect::<Vec<_>>(), ["b\"\\xfftOc\""]);
+		assert_eq!(found["b\"\\xfftOc\""].places.len(), 2);
+	}
+
+	#[test]
+	fn a_byte_string_in_a_message_is_not_counted() {
+		let label = "fn check(what: &[u8]) -> Result<(), Error> { Err(Error::invalid(what)) }\nfn a() { check(b\"JSON\"); }\nfn b() { check(b\"JSON\"); }";
+		assert!(check(&[("src/a.rs", label)]).is_empty());
+		assert!(check(&[("src/a.rs", "fn a() { Err(b\"gone\") }\nfn b() { println!(\"{:?}\", b\"gone\"); }")]).is_empty());
 	}
 }

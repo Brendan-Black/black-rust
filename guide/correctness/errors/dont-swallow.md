@@ -4,7 +4,15 @@ The swallows Rust allows: `let _ = result;`, `result.ok();`, `if let Ok(x) = res
 `.unwrap_or_default()` on an I/O or parse result. Propagate with `?` instead, adding context where the caller can't
 see it: `.map_err(|e| Error::Sync { order, warehouse, source: e })`, or `anyhow`'s `.context(...)` in a binary.
 
-A designed fallback is fine; say so, so the lint and the reader both know: `#[expect(clippy::let_underscore_must_use,
-reason = "a failed send only means the receiver is gone, which is how shutdown works")]`.
+Some errors are right to drop, such as a failure to delete a temporary file. Write every one of those the same way, so
+that searching for `let_underscore_must_use` finds them all, each with its reason:
+
+```rust
+#[expect(clippy::let_underscore_must_use, reason = "a failed send only means the receiver is gone, which is how shutdown works")]
+let _ = sender.send(event);
+```
+
+`drop(sender.send(event))` and `match sender.send(event) { Ok(()) | Err(_) => {} }` do the same thing where neither the
+lint nor the search sees it, so `cargo black check` rejects both, with or without a comment beside them.
 
 `unused_must_use` is `forbid` (correctness), so an ignored `Result` can't be `#[allow]`ed. Handle it or bind it.

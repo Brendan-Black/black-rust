@@ -11,7 +11,9 @@ use std::process::{Command, ExitCode};
 
 use toml_edit::{DocumentMut, Item, Key, Table};
 
+mod discards;
 mod magic_strings;
+mod sources;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LINTS: &str = include_str!("../standards/lints.toml");
@@ -28,7 +30,8 @@ const USAGE: &str = "usage: cargo black <sync|check>
   sync   write the standards into this project: rustfmt.toml, clippy.toml, .editorconfig, the lints in Cargo.toml,
          and .vscode/settings.json if there is none
   check  fail if any of those differ from the standards, if cargo fmt would change anything, if cargo clippy warns,
-         or if a string literal's value appears twice in a package's non-test code (magic-strings)
+         or if a package's non-test code has a string or byte string value in two literals, the same constant defined
+         twice (magic-strings), or a result discarded without `let _ =`
          --warnings  also list the magic strings that only warn, not just how many there are";
 /// The `check` flag that lists the magic strings that only warn.
 const WARNINGS_FLAG: &str = "--warnings";
@@ -131,21 +134,23 @@ fn check(list_warnings: bool) -> Result<bool, String> {
 	let manifest = manifest.to_str().ok_or("the workspace path isn't UTF-8")?;
 	ok &= cargo(manifest, &["fmt", "--all", "--check"])?;
 	ok &= cargo(manifest, &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
-	ok &= check_magic_strings(&workspace, list_warnings)?;
+	ok &= check_sources(&workspace, list_warnings)?;
 	Ok(ok)
 }
 
 const WARNING_LABEL: &str = "warning";
 const ERROR_LABEL: &str = "error";
 
-/// Reports every value repeated in a package's string literals, as an error or a warning by the package's settings, and
-/// says whether there were no errors.
-fn check_magic_strings(workspace: &Workspace, list_warnings: bool) -> Result<bool, String> {
+/// Runs the checks that read the source on each package's non-test code: magic strings, which are errors or warnings by the
+/// package's settings, and discarded results, which are errors. Says whether there were no errors.
+fn check_sources(workspace: &Workspace, list_warnings: bool) -> Result<bool, String> {
 	let mut unlisted = 0;
 	use magic_strings::{Level, MODULES_TABLE, Policy};
 	let root = workspace.root_manifest()?;
 	let in_workspace = settings_in(item_at(&root, WORKSPACE_BLACK), &format!("[{WORKSPACE_BLACK}]"))?;
 	let mut ok = true;
+	let mut discarded = false;
+	let relative = |file: &Path| file.strip_prefix(&workspace.root).unwrap_or(file).display().to_string();
 	for member in &workspace.members {
 		let manifest = read_manifest(member)?;
 		let black = item_at(&manifest, PACKAGE_BLACK);
@@ -160,7 +165,16 @@ fn check_magic_strings(workspace: &Workspace, list_warnings: bool) -> Result<boo
 		}
 		let policy = Policy::new(package, modules);
 		let dir = member.parent().ok_or("a package manifest has no directory")?;
-		for (value, finding) in magic_strings::findings(dir, &policy)? {
+		let sources = sources::sources(dir)?;
+		let found = magic_strings::findings(dir, &sources, &policy);
+		let values = found.values.into_iter().map(|(value, finding)| {
+			let arguments = finding.places.iter().filter(|p| p.kind == magic_strings::Kind::Argument).count();
+			(format!("magic string {value} appears {} times, {arguments} as an argument: name it", finding.places.len()), finding)
+		});
+		let constants = found.constants.into_iter().map(|((value, name), finding)| {
+			(format!("constant {name} is defined {} times as {value}: keep one, visible to all its users", finding.places.len()), finding)
+		});
+		for (problem, finding) in values.chain(constants) {
 			// Errors are always listed; warnings, which don't fail the build, only on request, so they aren't a wall of text
 			// nobody reads on every run.
 			if finding.level != Level::Deny && !list_warnings {
@@ -168,12 +182,7 @@ fn check_magic_strings(workspace: &Workspace, list_warnings: bool) -> Result<boo
 				continue;
 			}
 			let label = if finding.level == Level::Deny { ERROR_LABEL } else { WARNING_LABEL };
-			let arguments = finding.places.iter().filter(|p| p.kind == magic_strings::Kind::Argument).count();
-			eprintln!(
-				"{label}: magic string {value:?} appears {} times, {arguments} as an argument: name it (black conventions/values/magic-strings)",
-				finding.places.len()
-			);
-			let relative = |file: &'_ Path| file.strip_prefix(&workspace.root).unwrap_or(file).display().to_string();
+			eprintln!("{label}: {problem} (black conventions/values/magic-strings)");
 			let (shown, rest) = finding.triggering();
 			for place in shown {
 				let kind = match place.kind {
@@ -192,6 +201,21 @@ fn check_magic_strings(workspace: &Workspace, list_warnings: bool) -> Result<boo
 			}
 			ok &= finding.level != Level::Deny;
 		}
+		for discard in discards::discards(&sources) {
+			let what = match discard.kind {
+				discards::Kind::Drop => "`drop(..)` of a call: write `let _ = <call>;`",
+				discards::Kind::EmptyMatch => "a `match` that does nothing with a result: write `let _ = <result>;`",
+			};
+			eprintln!("{ERROR_LABEL}: {what} instead (black correctness/errors/dont-swallow)");
+			eprintln!("  {}:{}:{}", relative(&discard.file), discard.line, discard.column);
+			discarded = true;
+		}
+	}
+	if discarded {
+		eprintln!(
+			"note: where what is discarded is a Result, or anything else that must be used, Clippy then asks why: #[expect(clippy::let_underscore_must_use, reason = \"...\")]"
+		);
+		ok = false;
 	}
 	if unlisted > 0 {
 		eprintln!("{WARNING_LABEL}: {unlisted} more magic string(s) that only warn; `cargo black check {WARNINGS_FLAG}` lists them");

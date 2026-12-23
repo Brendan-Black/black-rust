@@ -1,13 +1,13 @@
 [package]
 name = "cargo-black"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Keeps a Rust project on the black standards: layout, lints, editor settings."
 license = "MIT"
 repository = "https://github.com/Brendan-Black/black-rust"
 
 [package.metadata.black]
-version = "0.3.1"
+version = "0.4.0"
 
 [dependencies]
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
@@ -26,3 +26,5 @@ unused_must_use = "forbid"
 let_underscore_must_use = "warn"
 # black errors/messages-for-debuggers: expect("why this can't fail") says what broke; unwrap() doesn't. Tests may unwrap.
 unwrap_used = "warn"
+# Every #[expect] or #[allow] says why, with reason = "...": the README asks for it, and this lint holds it.
+allow_attributes_without_reason = "warn"

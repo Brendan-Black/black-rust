@@ -10,6 +10,9 @@ pub mod headers {
 }
 ```
 
+Define each once, where all its users can see it. A private `const HOME: &str = "HOME"` in every file that reads the
+variable is the repeated literal again, with a name on each copy.
+
 ## The check, in Rust
 
 How the [repeated-literal
@@ -18,10 +21,14 @@ Rust. Settings are in the [README](../../../README.md#magic-strings).
 
 - **Project:** a Cargo package's non-test code.
 - **Argument:** includes a macro's arguments.
+- **Byte strings:** `b"tree"` is checked like `"tree"`, and the two never match. `*b"PACK"`, the array, is the same value
+  as `b"PACK"`.
 - **Definition:** a `const` or `static`, or an enum constant's arguments.
+- **Same name, same value:** `const`s and `static`s anywhere in the package, inside functions and inherent `impl`s
+  included. A trait dictates the name of a constant in `impl Trait for X`, and of its own default.
 - **Built from the literal:** `Some("hard")`, a variant, or a tuple struct.
 - **Proximity:** none (the default), a statement, a function, a file, a module, or the whole crate, which reports
-  nothing.
+  only what a constant is part of.
 - **Messages:** include `expect`'s message and a `debug_struct`'s field names.
 - **Not the project's:** `fs::read(..)` and `list.push(..)`, whatever the package names its own functions.
 - **Generated:** files under the build directory, or opening with a comment line that starts `@generated`

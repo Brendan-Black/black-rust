@@ -29,13 +29,13 @@ not yours. `#[rustfmt::skip]` on an item is the only way to keep a layout by han
 ## `cargo black`
 
 ```sh
-cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.3.1   # or: --path ~/github/rust/black-rust
+cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.4.0   # or: --path ~/github/rust/black-rust
 ```
 
 | Command | What it does |
 |---|---|
 | `cargo black sync` | Writes `rustfmt.toml`, `clippy.toml` and `.editorconfig`, and puts the lints in `Cargo.toml` (`[workspace.lints]` in a workspace, with `lints.workspace = true` in each package). Creates `.vscode/settings.json` if there is none, or lists what to change in an existing one. |
-| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings). For CI and before a commit. |
+| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, or a [result discarded](#discarded-results) without `let _ =`. For CI and before a commit. |
 
 The standards are compiled into `cargo black`, and `sync` records its version in `Cargo.toml`
 (`[package.metadata.black]` or `[workspace.metadata.black]`). `check` refuses to run with a different version, so a
@@ -55,10 +55,13 @@ runs; that's what `check` compares against.
 `check` reports every string value that appears in two literals of a package's non-test code, and every place it
 appears, by the definition in the guide's
 [repeated-literal check](https://github.com/Brendan-Black/black/blob/master/reference/magic-strings-check.md).
-Name it, with a `const` or an enum, and the literal appears once. Each package is checked on its own.
+Name it, with a `const` or an enum, and the literal appears once. A constant defined twice, with the same name and the
+same value, is reported too. Each package is checked on its own.
 
 Only identical values match: `"orderId"` matches `"orderId"` and nothing else, not `"orderid"` or
 `"orderIdList"`. Escapes are resolved first, so `"\x41"` matches `"A"`, and `r"a"` matches `"a"`.
+Byte strings are checked by the same rules, by their bytes, and shown as `b"tree"`. A byte string never matches a
+string: `b"tree"` and `"tree"` are different values, as one can't stand where the other does.
 
 | A repeated value… | Is |
 |---|---|
@@ -66,10 +69,15 @@ Only identical values match: `"orderId"` matches `"orderId"` and nothing else, n
 | never an argument: `let`, `return`, `==`, match arms, and a literal in a constructor such as `Some("hard")` | an error, by `magic-strings-elsewhere` |
 | a literal beside a `const` or `static` it could use: one whose whole value is the string, and which is `pub`, or the literal is in its module or one inside it (a binary's constants are its own) | an error. Use the constant if it names the same concept; if it names another that shares the spelling, give the literal a name of its own |
 | a literal beside a constant it could not use | judged as if the constant weren't there |
-| only ever in `const`s and `static`s | not reported |
+| only ever in `const`s and `static`s, under different names | not reported: two concepts that share a spelling |
+| the whole value of two or more `const`s or `static`s with the same name | an error, by `magic-strings-elsewhere`, whatever the proximity and whether or not a literal has the value too. Keep one, visible to all its users |
 
-Rust specifics: a literal is an argument when it is passed straight to a call, or inside `&`, `( )`, `[ ]` or a tuple
-there. A literal a value is built from (`Some(..)`, `Ok(..)`, a tuple struct or variant) is elsewhere, whether or not
+Constants with the same name count wherever they are: in a module, a function, or an inherent `impl`. One in an `impl
+Trait for X`, or a trait's own default, doesn't, as the trait chose its name; nor does a table with the string among its
+entries.
+
+Rust specifics: a literal is an argument when it is passed straight to a call, or inside `&`, `*`, `( )`, `[ ]` or a
+tuple there. A literal a value is built from (`Some(..)`, `Ok(..)`, a tuple struct or variant) is elsewhere, whether or not
 that value is passed on. Every literal in a macro call is an argument, except the message. A function is any `fn`, and a literal outside one belongs to the item it is in. Not counted:
 messages (the format string of `format!`, `print!`/`println!`/`eprintln!`, `write!`, `panic!`, `assert!` and its kin,
 `anyhow!`/`bail!`/`ensure!` and the `log`/`tracing` macros, and what is formatted into it; the arguments of `expect`,
@@ -111,7 +119,7 @@ headers and flags have none, so such a value is almost always text for people.
 
 `magic-strings-proximity` loosens the check: a value whose literals all sit this close together isn't reported,
 however many are arguments. By default nothing is close, and a repeat is reported wherever it sits. A constant among
-them is never close: a constant plus a literal should use the constant.
+them is never close: a constant plus a literal should use the constant, and two constants with one name should be one.
 
 | Proximity | Literals are close when they are all in |
 |---|---|
@@ -120,7 +128,7 @@ them is never close: a constant plus a literal should use the constant.
 | `"function"` | one function, or one item outside a function |
 | `"file"` | one file |
 | `"module"` | one module below the crate root and the modules inside it (`cli`, `cli::log`), or the root module's own files |
-| `"crate"` | the package: nothing is reported |
+| `"crate"` | the package: nothing is reported but what a constant is part of |
 
 A module's table, `[package.metadata.black.modules."cli::log"]` (with or without `crate::`), takes the same four
 settings for that module and the modules inside it. A file's module comes from its path: `src/cli/log.rs` and
@@ -132,3 +140,18 @@ proximity among them, and a module set to `"allow"` isn't counted at all.
 Each finding lists first the places that make it its level: for a value passed as an argument, its arguments and the
 other uses in their files. Uses in files with no argument follow on one line, by file. Errors are always listed. Values
 that only warn are counted on one line, so the build output stays short; `cargo black check --warnings` lists them too.
+
+## Discarded results
+
+An error dropped on purpose is written `let _ = <call>;`, so that one search finds them all, and Clippy's
+`let_underscore_must_use` then asks for the reason: `#[expect(clippy::let_underscore_must_use, reason = "...")]`
+([don't swallow errors](guide/correctness/errors/dont-swallow.md)). No lint sees the ways round that form, so `check`
+reports two of them, in a package's non-test code, as errors:
+
+- **`drop(<call>)`**, also as `mem::drop`: `drop(fs::remove_file(path))`. Dropping a variable (`drop(guard)`) is fine, and
+  so are `drop(f()?)` and `drop` passed as a function.
+- **A `match` that does nothing with a `Result`**: every arm is empty (`{}` or `()`) and has no guard, as in
+  `match f() { Ok(()) | Err(_) => {} }`. A comment in the arm doesn't change that; the reason goes in the `#[expect]`.
+
+The check reads the syntax, not the types, so it also reports a `drop(<call>)` whose value isn't a `Result`
+(`drop(parts.pop())`). `let _ = parts.pop();` does the same, and Clippy asks for no reason there. There is no setting.

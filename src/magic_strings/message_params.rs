@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use syn::visit::{self, Visit};
 
-use super::{MESSAGE_METHODS, is_lone_string, is_message_call, is_test, item_attrs, macro_arguments};
+use super::{MESSAGE_METHODS, is_lone_string, is_message_call, macro_arguments};
+use crate::sources::{is_test, item_attrs};
 
 /// A function as calls name it. `owner` is the type of an associated function without `self` (`Type::f(..)`), and
 /// `None` for free functions and for methods, which a call names by `.f(..)` alone.

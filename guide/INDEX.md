@@ -19,11 +19,11 @@ A rule with no file here applies as written.
 | [conventions/values/debug-strings](conventions/values/debug-strings.md) | `Debug` is debug output; `Display` only for small wrappers and errors |
 | [correctness/values/secrets-in-logs](correctness/values/secrets-in-logs.md) | derived `Debug` prints every field |
 | [correctness/values/no-markup-from-strings](correctness/values/no-markup-from-strings.md) | `format!` is concatenation; `Command::arg` |
-| [correctness/errors/dont-swallow](correctness/errors/dont-swallow.md) | `let _ =`, `.ok()`, `if let Ok`; `?` with context |
+| [correctness/errors/dont-swallow](correctness/errors/dont-swallow.md) | `let _ =`, `.ok()`, `if let Ok`; `?` with context; one form for an error dropped on purpose |
 | [conventions/errors/expected-failures](conventions/errors/expected-failures.md) | enums and `Result`; panics are for bugs |
 | [conventions/errors/messages-for-debuggers](conventions/errors/messages-for-debuggers.md) | `expect("why")`, not `unwrap()` |
 | [conventions/errors/messages-for-callers](conventions/errors/messages-for-callers.md) | `ErrorCode` enum |
-| [correctness/errors/nothing-half-done](correctness/errors/nothing-half-done.md) | write a temporary file, then `fs::rename` |
+| [correctness/errors/nothing-half-done](correctness/errors/nothing-half-done.md) | write a temporary file, then `fs::rename`; flush the directory too |
 | [correctness/values/monotonic-time](correctness/values/monotonic-time.md) | `Instant`, not `SystemTime` |
 | [conventions/testing/self-contained](conventions/testing/self-contained.md) | no `thread::sleep`, tests run in parallel, `set_var` |
 | [conventions/testing/pseudos](conventions/testing/pseudos.md) | a pseudo behind a trait |
@@ -38,8 +38,9 @@ with `check.command = "clippy"`.
 |---|---|
 | Layout | rustfmt, with [`rustfmt.toml`](../standards/rustfmt.toml): tabs (2 wide), 160 columns |
 | Compiler and Clippy warnings | rustc and Clippy defaults, plus [`lints.toml`](../standards/lints.toml), with `-D warnings` |
-| Don't swallow errors (correctness) | `unused_must_use = "forbid"`: an ignored `Result` is an error no `#[allow]` lifts; Clippy's `let_underscore_must_use` |
+| Don't swallow errors (correctness) | `unused_must_use = "forbid"`: an ignored `Result` is an error no `#[allow]` lifts; Clippy's `let_underscore_must_use`; `cargo black check`: `drop(call())` and a `match` that does nothing with a `Result` are errors ([README](../README.md#discarded-results)) |
+| A reason for every lint relaxed | Clippy's `allow_attributes_without_reason` |
 | Messages for the person debugging | Clippy's `unwrap_used` (tests may unwrap) |
 | No null across boundaries | The language: there is no null |
 | Exhaustive handling of outcomes | The compiler: `match` on an enum |
-| Name magic strings | `cargo black check`: a string value written twice in a package's non-test code is an error; `magic-strings`, `magic-strings-elsewhere`, `magic-strings-whitespace` and `magic-strings-proximity` change that ([README](../README.md#magic-strings)) |
+| Name magic strings | `cargo black check`: a string or byte string value written twice in a package's non-test code is an error, and so is a constant defined twice with one name and value; `magic-strings`, `magic-strings-elsewhere`, `magic-strings-whitespace` and `magic-strings-proximity` change that ([README](../README.md#magic-strings)) |
