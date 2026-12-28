@@ -60,7 +60,8 @@ runs; that's what `check` compares against.
 appears, by the definition in the guide's
 [repeated-literal check](https://github.com/Brendan-Black/black/blob/master/reference/magic-strings-check.md).
 Name it, with a `const` or an enum, and the literal appears once. A constant defined twice, with the same name and the
-same value, is reported too. Each package is checked on its own.
+same value, is reported too. Each package is checked on its own,
+but for [constants repeated across packages](#across-packages).
 
 Only identical values match: `"orderId"` matches `"orderId"` and nothing else, not `"orderid"` or
 `"orderIdList"`. Escapes are resolved first, so `"\x41"` matches `"A"`, and `r"a"` matches `"a"`.
@@ -108,6 +109,7 @@ package that doesn't set its own, and a module's table sets them for part of a p
 [package.metadata.black]
 magic-strings = "warn"              # values passed as arguments: "deny" (default), "warn" or "allow"
 magic-strings-elsewhere = "warn"    # the most a value that is never an argument can be: "deny" (default), "warn" or "allow"
+magic-strings-across-packages = "deny" # a constant that several packages of the workspace define: "warn" (default), "deny" or "allow"
 magic-strings-whitespace = true     # also check values with whitespace in them (default false)
 magic-strings-proximity = "file"    # how close a value's literals may sit and go unreported: "none" (default), "statement", "function", "file", "module", "crate"
 
@@ -134,7 +136,7 @@ them is never close: a constant plus a literal should use the constant, and two 
 | `"module"` | one module below the crate root and the modules inside it (`cli`, `cli::log`), or the root module's own files |
 | `"crate"` | the package: nothing is reported but what a constant is part of |
 
-A module's table, `[package.metadata.black.modules."cli::log"]` (with or without `crate::`), takes the same four
+A module's table, `[package.metadata.black.modules."cli::log"]` (with or without `crate::`), takes the same
 settings for that module and the modules inside it. A file's module comes from its path: `src/cli/log.rs` and
 `src/cli/log/mod.rs` are `cli::log`; `src/lib.rs`, `src/main.rs`, `src/bin/*.rs` and `build.rs` are the crate root. The
 longest matching table decides each setting it sets; the rest come from the next module up, then the package, then the
@@ -144,6 +146,21 @@ proximity among them, and a module set to `"allow"` isn't counted at all.
 Each finding lists first the places that make it its level: for a value passed as an argument, its arguments and the
 other uses in their files. Uses in files with no argument follow on one line, by file. Errors are always listed. Values
 that only warn are counted on one line, so the build output stays short; `cargo black check --warnings` lists them too.
+
+### Across packages
+
+A constant that several packages of a workspace define, with one name and value, may be one concept defined twice, or two
+that happen to agree. Sharing it takes a crate that all its users depend on, which isn't always worth it. So this is a
+warning by default, and `magic-strings-across-packages` sets its level, for a workspace, a package or a module. The
+constants that count are the same as within a package.
+
+Each finding says whether one of the definitions could already be used: whether it is public, by `pub mod` or `pub use`, in
+a library that another of the packages has as a normal dependency. Then it names it (`my_core::refs::HEAD`) and the
+packages that can use it. It follows `pub use` within the library, but not from one
+library to another, nor `#[path]`, so "none is public" can be wrong about a constant that is only public that way.
+
+A definition in a package or module set to `"allow"` isn't counted, nor is one where `magic-strings` is `"allow"`; the
+rest take the most severe of their levels. Warnings have a count of their own, and `--warnings` lists them.
 
 ## Discarded results
 

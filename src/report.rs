@@ -16,6 +16,7 @@ const ERROR_LABEL: &str = "error";
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Check {
 	MagicStrings,
+	AcrossPackages,
 	UnboundedReads,
 	LossyBytes,
 }
@@ -25,6 +26,7 @@ impl Check {
 	fn counted(self) -> &'static str {
 		match self {
 			Self::MagicStrings => "more magic string(s)",
+			Self::AcrossPackages => "constant(s) repeated across packages",
 			Self::UnboundedReads => "unbounded read(s)",
 			Self::LossyBytes => "lossy text(s) turned into bytes",
 		}

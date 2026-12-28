@@ -13,6 +13,7 @@ use std::process::{Command, ExitCode};
 use toml_edit::{DocumentMut, Item, Key, Table};
 
 use console::Console;
+use magic_strings::across_packages::{self, Package};
 use report::{Check, Report};
 
 mod console;
@@ -159,9 +160,10 @@ fn check(list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 /// The level of the unbounded-read and the lossy-bytes checks where no table sets it.
 const DEFAULT_LEVEL: magic_strings::Level = magic_strings::Level::Warn;
 /// Every setting of the source checks that a project may set, which sync carries over.
-const CHECK_SETTINGS: [&str; 6] = [
+const CHECK_SETTINGS: [&str; 7] = [
 	magic_strings::SETTING,
 	magic_strings::ELSEWHERE_SETTING,
+	magic_strings::ACROSS_SETTING,
 	magic_strings::WHITESPACE_SETTING,
 	magic_strings::PROXIMITY_SETTING,
 	unbounded_reads::SETTING,
@@ -176,11 +178,19 @@ fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Conso
 	let in_workspace = settings_in(item_at(&root, WORKSPACE_BLACK), &format!("[{WORKSPACE_BLACK}]"))?;
 	let mut report = Report::new(console, &workspace.root, list_warnings);
 	let mut discarded = false;
+	let mut packages = Vec::new();
 	for member in &workspace.members {
-		let policy = policy_of(member, in_workspace)?;
-		let dir = member.parent().ok_or("a package manifest has no directory")?;
+		let policy = policy_of(&member.manifest, in_workspace)?;
+		let dir = member.manifest.parent().ok_or("a package manifest has no directory")?;
 		let sources = sources::sources(dir)?;
-		report_magic_strings(magic_strings::findings(dir, &sources, &policy), &mut report)?;
+		let mut found = magic_strings::findings(dir, &sources, &policy);
+		packages.push(Package {
+			name: member.name.clone(),
+			library: member.library.clone(),
+			dependencies: member.dependencies.clone(),
+			constants: std::mem::take(&mut found.named),
+		});
+		report_magic_strings(found, &mut report)?;
 		for read in unbounded_reads::unbounded_reads(&sources) {
 			let level = policy.settings_for(&magic_strings::module_of(dir, &read.file)).unbounded_reads.unwrap_or(DEFAULT_LEVEL);
 			let place = report.place(&read.file, read.line, read.column);
@@ -208,6 +218,7 @@ fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Conso
 			report.error(format_args!("{problem} (black correctness/values/no-markup-from-strings)"), &[place])?;
 		}
 	}
+	report_across_packages(&packages, &mut report)?;
 	if discarded {
 		report.note(
 			"where what is discarded is a Result, or anything else that must be used, Clippy then asks why: #[expect(clippy::let_underscore_must_use, reason = \"...\")]",
@@ -257,9 +268,28 @@ fn report_magic_strings(found: magic_strings::Findings, report: &mut Report) -> 
 	Ok(())
 }
 
+/// Reports the constants that several packages define.
+fn report_across_packages(packages: &[Package], report: &mut Report) -> Result<(), String> {
+	for repeated in across_packages::repeated(packages) {
+		let advice = match &repeated.usable {
+			Some(usable) => {
+				format!("`{}` is public, and its crate is a dependency of {}: if they are one concept, keep that one", usable.path, usable.dependents.join(", "))
+			}
+			None => "none is public in a crate that another of them depends on: if they are one concept, give it one owner".to_owned(),
+		};
+		let places: Vec<String> = repeated.places.iter().map(|p| report.place(&p.file, p.line, p.column)).collect();
+		let problem = format_args!(
+			"constant {} is defined in {} packages as {}; {advice} (black conventions/values/magic-strings)",
+			repeated.name, repeated.packages, repeated.value
+		);
+		report.finding(Check::AcrossPackages, repeated.level, problem, &places)?;
+	}
+	Ok(())
+}
+
 /// The source checks' settings in one table, if it is there; `place` names it in errors.
 fn settings_in(table: Option<&toml_edit::Item>, place: &str) -> Result<magic_strings::Settings, String> {
-	use magic_strings::{ELSEWHERE_SETTING, Level, PROXIMITY_SETTING, Proximity, SETTING, Settings, WHITESPACE_SETTING};
+	use magic_strings::{ACROSS_SETTING, ELSEWHERE_SETTING, Level, PROXIMITY_SETTING, Proximity, SETTING, Settings, WHITESPACE_SETTING};
 	let Some(table) = table else { return Ok(Settings::default()) };
 	let text = |key: &str| -> Result<Option<String>, String> {
 		table.get(key).map(|v| v.as_str().map(str::to_owned).ok_or_else(|| format!("{place}: {key} isn't a string"))).transpose()
@@ -274,6 +304,7 @@ fn settings_in(table: Option<&toml_edit::Item>, place: &str) -> Result<magic_str
 	Ok(Settings {
 		level: text(SETTING)?.map(|v| Level::parse(SETTING, &v)).transpose().map_err(with_place)?,
 		elsewhere: text(ELSEWHERE_SETTING)?.map(|v| Level::parse(ELSEWHERE_SETTING, &v)).transpose().map_err(with_place)?,
+		across: text(ACROSS_SETTING)?.map(|v| Level::parse(ACROSS_SETTING, &v)).transpose().map_err(with_place)?,
 		whitespace: table.get(WHITESPACE_SETTING).map(|v| v.as_bool().ok_or_else(|| format!("{place}: {WHITESPACE_SETTING} isn't true or false"))).transpose()?,
 		proximity: text(PROXIMITY_SETTING)?.map(|v| Proximity::parse(&v)).transpose().map_err(with_place)?,
 		unbounded_reads: text(unbounded_reads::SETTING)?.map(|v| Level::parse(unbounded_reads::SETTING, &v)).transpose().map_err(with_place)?,
@@ -344,7 +375,44 @@ fn differences(wanted: &serde_json::Value, existing: &serde_json::Value, prefix:
 /// The workspace cargo black was run in: its root, and the manifests of its packages.
 struct Workspace {
 	root: PathBuf,
-	members: Vec<PathBuf>,
+	members: Vec<Member>,
+}
+
+/// A package of the workspace, as cargo sees it.
+#[derive(PartialEq, Eq, Debug)]
+struct Member {
+	manifest: PathBuf,
+	name: String,
+	/// Its library's name in code, if it has a library.
+	library: Option<String>,
+	/// The names of the workspace's packages it depends on, but for development or its build script.
+	dependencies: Vec<String>,
+}
+
+/// The keys of cargo metadata's output that name a package, a target or a dependency, and its kind.
+const NAME_KEY: &str = "name";
+const KIND_KEY: &str = "kind";
+/// The key of the folder a dependency on a package of the workspace names.
+const PATH_KEY: &str = "path";
+/// The kinds of library whose constants another crate can use: not a procedural macro, nor one for C.
+const LIBRARY_KINDS: [&str; 2] = ["lib", "rlib"];
+
+impl Member {
+	/// A package from cargo metadata's `packages`.
+	fn of(package: &serde_json::Value) -> Option<Self> {
+		let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+		let listed = |key: &str| package[key].as_array().into_iter().flatten();
+		let is_library = |target: &&serde_json::Value| {
+			target[KIND_KEY].as_array().is_some_and(|kinds| kinds.iter().any(|kind| LIBRARY_KINDS.iter().any(|library| kind == library)))
+		};
+		Some(Self {
+			manifest: PathBuf::from(package["manifest_path"].as_str()?),
+			name: text(&package[NAME_KEY])?,
+			library: listed("targets").find(is_library).and_then(|target| text(&target[NAME_KEY])),
+			// A normal dependency has no kind. One of the workspace has a path.
+			dependencies: listed("dependencies").filter(|d| d[KIND_KEY].is_null() && d[PATH_KEY].is_string()).filter_map(|d| text(&d[NAME_KEY])).collect(),
+		})
+	}
 }
 
 impl Workspace {
@@ -357,8 +425,8 @@ impl Workspace {
 		}
 		let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("reading cargo metadata's output: {e}"))?;
 		let root = metadata["workspace_root"].as_str().ok_or("cargo metadata gave no workspace_root")?;
-		let members =
-			metadata["packages"].as_array().ok_or("cargo metadata gave no packages")?.iter().filter_map(|p| p["manifest_path"].as_str().map(PathBuf::from)).collect();
+		let packages = metadata["packages"].as_array().ok_or("cargo metadata gave no packages")?;
+		let members = packages.iter().map(Member::of).collect::<Option<_>>().ok_or("cargo metadata gave a package with no name or manifest")?;
 		Ok(Self { root: PathBuf::from(root), members })
 	}
 
@@ -380,8 +448,8 @@ impl Workspace {
 		let in_workspace = owner(&doc) == WORKSPACE_BLACK;
 		wanted.push(Wanted { path: root_path.clone(), contents: synced_root(doc, &root_path)? });
 		if in_workspace {
-			for member in self.members.iter().filter(|m| **m != root_path) {
-				wanted.push(Wanted { path: member.clone(), contents: synced_member(read_manifest(member)?)? });
+			for Member { manifest, .. } in self.members.iter().filter(|m| m.manifest != root_path) {
+				wanted.push(Wanted { path: manifest.clone(), contents: synced_member(read_manifest(manifest)?)? });
 			}
 		}
 		Ok(wanted)
@@ -616,6 +684,29 @@ mod tests {
 	const STALE: &str = "\n[package.metadata.black]\nversion = \"0.0.1\"\n\n[lints.rust]\nunused_must_use = \"allow\"\n";
 
 	#[test]
+	fn a_member_is_read_from_cargos_metadata() {
+		let member = |json: &str| Member::of(&serde_json::from_str(json).unwrap());
+		let package = r#"{ "name": "my-core", "manifest_path": "/w/core/Cargo.toml",
+			"targets": [{ "kind": ["test"], "name": "t" }, { "kind": ["lib"], "name": "my_core" }],
+			"dependencies": [
+				{ "name": "names", "kind": null, "path": "/w/names" },
+				{ "name": "syn", "kind": null },
+				{ "name": "pseudo", "kind": "dev", "path": "/w/pseudo" },
+				{ "name": "codegen", "kind": "build", "path": "/w/codegen" }
+			] }"#;
+		let want = Member {
+			manifest: PathBuf::from("/w/core/Cargo.toml"),
+			name: "my-core".to_owned(),
+			library: Some("my_core".to_owned()),
+			dependencies: vec!["names".to_owned()],
+		};
+		assert_eq!(member(package), Some(want));
+		let macros = r#"{ "name": "m", "manifest_path": "/w/m/Cargo.toml", "targets": [{ "kind": ["proc-macro"], "name": "m" }], "dependencies": [] }"#;
+		assert_eq!(member(macros).and_then(|m| m.library), None);
+		assert_eq!(member(r#"{ "name": "m" }"#), None);
+	}
+
+	#[test]
 	fn each_table_goes_with_the_others_under_its_key() {
 		let lints = ["[lints.rust]", "[lints.clippy]"];
 		let workspace_lints = ["[workspace.lints.rust]", "[workspace.lints.clippy]"];
@@ -669,7 +760,7 @@ mod tests {
 	}
 
 	/// The settings that are the level of a check other than the magic strings'.
-	const OTHER_LEVELS: [&str; 2] = [unbounded_reads::SETTING, lossy_bytes::SETTING];
+	const OTHER_LEVELS: [&str; 3] = [magic_strings::ACROSS_SETTING, unbounded_reads::SETTING, lossy_bytes::SETTING];
 
 	#[test]
 	fn the_levels_of_the_other_checks_survive_sync() {
@@ -686,6 +777,7 @@ mod tests {
 	#[test]
 	fn a_table_sets_the_levels_of_the_other_checks() {
 		let read = |name: &str, level: &str| settings_in(parse(&format!("[t]\n{name} = \"{level}\"\n"), Path::new(MANIFEST)).unwrap().get("t"), "t");
+		assert_eq!(read(magic_strings::ACROSS_SETTING, "warn").unwrap().across, Some(magic_strings::Level::Warn));
 		assert_eq!(read(unbounded_reads::SETTING, "deny").unwrap().unbounded_reads, Some(magic_strings::Level::Deny));
 		assert_eq!(read(lossy_bytes::SETTING, "allow").unwrap().lossy_bytes, Some(magic_strings::Level::Allow));
 		for name in OTHER_LEVELS {

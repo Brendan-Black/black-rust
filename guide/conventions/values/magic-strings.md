@@ -11,7 +11,8 @@ pub mod headers {
 ```
 
 Define each once, where all its users can see it. A private `const HOME: &str = "HOME"` in every file that reads the
-variable is the repeated literal again, with a name on each copy.
+variable is the repeated literal again, with a name on each copy. Where the users are
+several crates, the owner is a crate they all depend on; without one, a copy in each can be the lesser evil.
 
 ## The check, in Rust
 
@@ -26,6 +27,8 @@ Rust. Settings are in the [README](../../../README.md#magic-strings).
 - **Definition:** a `const` or `static`, or an enum constant's arguments.
 - **Same name, same value:** `const`s and `static`s anywhere in the package, inside functions and inherent `impl`s
   included. A trait dictates the name of a constant in `impl Trait for X`, and of its own default.
+- **Across projects:** the packages of a workspace. A definition is usable as it is where it is public, by `pub mod` or
+  `pub use`, in a library that another of the packages has as a normal dependency.
 - **Built from the literal:** `Some("hard")`, a variant, or a tuple struct.
 - **Proximity:** none (the default), a statement, a function, a file, a module, or the whole crate, which reports
   only what a constant is part of.

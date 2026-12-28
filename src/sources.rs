@@ -70,9 +70,11 @@ fn out_of_line_tests(items: &[syn::Item], dir: &Path, file_dir: &Path, out: &mut
 	}
 }
 
+const PATH_ATTRIBUTE: &str = "path";
+
 /// `#[path = "..."]`'s value.
 fn path_attribute(attrs: &[syn::Attribute]) -> Option<String> {
-	attrs.iter().find(|a| a.path().is_ident("path")).and_then(|a| match &a.meta {
+	attrs.iter().find(|a| a.path().is_ident(PATH_ATTRIBUTE)).and_then(|a| match &a.meta {
 		syn::Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }), .. }) => Some(s.value()),
 		_ => None,
 	})

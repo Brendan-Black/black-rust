@@ -6,17 +6,19 @@ use std::process::Command;
 
 const CARGO_BLACK: &str = env!("CARGO_BIN_EXE_cargo-black");
 
+/// The manifest of a second package in the workspace, where a test has one.
+const MEMBER: &str = "b/Cargo.toml";
+
 /// A package of its own, in a folder of the test's own.
-struct Package {
+struct Package<'a> {
 	dir: PathBuf,
+	files: Vec<(&'a str, &'a str)>,
 }
 
-impl Package {
+impl<'a> Package<'a> {
 	/// A package named `a`, with these files beside its manifest, each by its path.
-	fn new(folder: &str, files: &[(&str, &str)]) -> Self {
-		let package = Self { dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder) };
-		files.iter().for_each(|(path, contents)| package.write(path, contents));
-		package
+	fn new(folder: &str, files: &[(&'a str, &'a str)]) -> Self {
+		Self { dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder), files: files.to_vec() }
 	}
 
 	fn write(&self, path: &str, contents: &str) {
@@ -31,9 +33,12 @@ impl Package {
 		(ran.status.success(), String::from_utf8_lossy(&ran.stderr).into_owned())
 	}
 
-	/// Syncs the package with this at the end of its manifest, then runs `cargo black` with `args`.
+	/// Writes the package, with this at the end of its manifest, syncs it, then runs `cargo black` with `args`.
 	fn check(&self, setting: &str, args: &[&str]) -> (bool, String) {
-		self.write("Cargo.toml", &format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n{setting}"));
+		self.files.iter().for_each(|(path, contents)| self.write(path, contents));
+		let members = if self.files.iter().any(|(path, _)| *path == MEMBER) { "\"b\"" } else { "" };
+		let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+		self.write("Cargo.toml", &format!("{package}\n[workspace]\nmembers = [{members}]\n{setting}"));
 		let (synced, said) = self.black(&["sync"]);
 		assert!(synced, "{said}");
 		self.black(args)
@@ -80,4 +85,18 @@ fn lossy_bytes_at_each_level() {
 	let lossy = "/// Writes it.\npub fn f(b: &[u8]) -> Vec<u8> {\n\tlet text = String::from_utf8_lossy(b);\n\ttext.as_bytes().to_vec()\n}\n";
 	let package = Package::new("lossy", &[("src/lib.rs", lossy)]);
 	has_levels(&package, "lossy-bytes", "lossy text turned into bytes by `.as_bytes()`", "src/lib.rs:4:7", "1 lossy text(s) turned into bytes that only warn");
+}
+
+#[test]
+fn constants_across_packages_at_each_level() {
+	let constant = "/// The variable.\npub const HOME: &str = \"HOME\";\n";
+	let alone = "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n";
+	let depends = format!("{alone}a = {{ path = \"..\" }}\n");
+	let package = Package::new("across", &[("src/lib.rs", constant), ("b/src/lib.rs", constant), (MEMBER, &depends)]);
+	let found = "constant HOME is defined in 2 packages as \"HOME\"; `a::HOME` is public, and its crate is a dependency of b";
+	has_levels(&package, "magic-strings-across-packages", found, "b/src/lib.rs:2:24", "1 constant(s) repeated across packages that only warn");
+
+	let package = Package::new("across_alone", &[("src/lib.rs", constant), ("b/src/lib.rs", constant), (MEMBER, alone)]);
+	let (passed, said) = package.check("", &["check", "--warnings"]);
+	assert!(passed && said.contains("none is public in a crate that another of them depends on"), "{said}");
 }

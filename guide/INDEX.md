@@ -51,4 +51,4 @@ through rust-analyzer with `check.command = "clippy"`.
 | Bytes aren't text | `cargo black check`: lossy text turned back into bytes or a path, without a `// lossy: ` reason, is a warning; `lossy-bytes` changes the level ([README](../README.md#lossy-bytes)) |
 | No null across boundaries | The language: there is no null |
 | Exhaustive handling of outcomes | The compiler: `match` on an enum |
-| Name magic strings | `cargo black check`: a string or byte string value written twice in a package's non-test code is an error, and so is a constant defined twice with one name and value; `magic-strings`, `magic-strings-elsewhere`, `magic-strings-whitespace` and `magic-strings-proximity` change that ([README](../README.md#magic-strings)) |
+| Name magic strings | `cargo black check`: a string or byte string value written twice in a package's non-test code is an error, and so is a constant defined twice with one name and value; one that several packages of a workspace define is a warning; `magic-strings`, `magic-strings-across-packages`, `magic-strings-elsewhere`, `magic-strings-whitespace` and `magic-strings-proximity` change that ([README](../README.md#magic-strings)) |

@@ -32,10 +32,12 @@ use std::path::{Path, PathBuf};
 
 use syn::visit::{self, Visit};
 
+pub mod across_packages;
 mod message_params;
 
 use crate::prints::{TO_STDERR, TO_STDOUT};
 use crate::sources::{BIN_DIR, BUILD_SCRIPT, Source, impl_item_attrs, is_test, item_attrs};
+use across_packages::{Exports, is_exported};
 use message_params::MessageParams;
 
 /// What a literal stands for, its escapes resolved. A string and a byte string are never the same value.
@@ -88,6 +90,9 @@ pub const SETTING: &str = "magic-strings";
 /// The most severe a value that is never an argument can be, set the same way. Deny by default: a value written twice
 /// is an error whether or not it is passed on.
 pub const ELSEWHERE_SETTING: &str = "magic-strings-elsewhere";
+/// The level for a constant that several packages of the workspace define with one name and value, set the same way: see
+/// [`across_packages`]. Warn by default.
+pub const ACROSS_SETTING: &str = "magic-strings-across-packages";
 /// Whether values with whitespace in them are checked, set the same way: `true` or `false`. False by default: a key, a
 /// header or a flag has none, so a value with a space or a newline is almost always text for people.
 pub const WHITESPACE_SETTING: &str = "magic-strings-whitespace";
@@ -170,6 +175,8 @@ impl Level {
 pub struct Settings {
 	pub level: Option<Level>,
 	pub elsewhere: Option<Level>,
+	/// The level of a constant repeated across packages.
+	pub across: Option<Level>,
 	pub whitespace: Option<bool>,
 	pub proximity: Option<Proximity>,
 	/// The level of the unbounded-read check, which shares these tables.
@@ -184,6 +191,7 @@ impl Settings {
 		Self {
 			level: self.level.or(outer.level),
 			elsewhere: self.elsewhere.or(outer.elsewhere),
+			across: self.across.or(outer.across),
 			whitespace: self.whitespace.or(outer.whitespace),
 			proximity: self.proximity.or(outer.proximity),
 			unbounded_reads: self.unbounded_reads.or(outer.unbounded_reads),
@@ -198,6 +206,7 @@ struct Resolved {
 	level: Level,
 	/// Already capped at `level`.
 	elsewhere: Level,
+	across: Level,
 	whitespace: bool,
 	proximity: Proximity,
 }
@@ -236,15 +245,19 @@ impl Policy {
 		Resolved {
 			level,
 			elsewhere: settings.elsewhere.unwrap_or(Level::Deny).min(level),
+			across: settings.across.unwrap_or(Level::Warn),
 			whitespace: settings.whitespace.unwrap_or(false),
 			proximity: settings.proximity.unwrap_or(Proximity::None),
 		}
 	}
 }
 
+/// What a path starts with to be read from the crate's root.
+const CRATE_ROOT: &str = "crate";
+
 /// `"crate::cli::log"` or `"cli::log"` as the module path `["cli", "log"]`.
 fn module_path_of(path: &str) -> Vec<String> {
-	path.split("::").filter(|part| !part.is_empty() && *part != "crate").map(str::to_owned).collect()
+	path.split("::").filter(|part| !part.is_empty() && *part != CRATE_ROOT).map(str::to_owned).collect()
 }
 
 /// A file's module path, from where it is in the package: `src/cli/log.rs` and `src/cli/log/mod.rs` are `cli::log`;
@@ -303,6 +316,8 @@ pub struct Place {
 	named: bool,
 	/// For a definition that is a name for this string, that name, unless a trait chose it.
 	name: Option<String>,
+	/// For a definition that other crates can name, the path by which they do, without the crate's name.
+	exported: Option<Vec<String>>,
 	/// The binary the file is the root of (`src/main.rs`, `src/bin/*.rs`, `build.rs`), each a crate of its own; none for
 	/// the library.
 	binary: Option<PathBuf>,
@@ -333,11 +348,21 @@ pub struct Findings {
 	pub values: BTreeMap<Value, Finding>,
 	/// The constants defined twice, by value and name.
 	pub constants: BTreeMap<(Value, String), Finding>,
+	/// Every constant that is a name for its string, reported or not, for [`across_packages`].
+	pub named: Vec<Constant>,
+}
+
+/// A constant that is a name for a string, by its author's choice.
+pub struct Constant {
+	pub value: Value,
+	pub name: String,
+	pub place: Place,
 }
 
 /// What to report in the package's non-test code.
 pub fn findings(package_dir: &Path, parsed: &[Source], policy: &Policy) -> Findings {
 	let messages = MessageParams::of(&parsed.iter().map(|source| &source.syntax).collect::<Vec<_>>());
+	let exports = Exports::of(package_dir, parsed);
 	let mut seen: BTreeMap<Value, Vec<Place>> = BTreeMap::new();
 	let mut counters = Counters::default();
 	for Source { path: file, syntax, .. } in parsed {
@@ -350,6 +375,8 @@ pub fn findings(package_dir: &Path, parsed: &[Source], policy: &Policy) -> Findi
 		}
 		let mut finder = Finder {
 			file,
+			exports: &exports,
+			in_library: across_packages::library_module(package_dir, file),
 			module,
 			settings,
 			seen: &mut seen,
@@ -366,8 +393,13 @@ pub fn findings(package_dir: &Path, parsed: &[Source], policy: &Policy) -> Findi
 		};
 		finder.in_scope(|f| f.visit_file(syntax));
 	}
-	let mut found = Findings { values: BTreeMap::new(), constants: BTreeMap::new() };
+	let mut found = Findings { values: BTreeMap::new(), constants: BTreeMap::new(), named: Vec::new() };
 	for (value, places) in seen {
+		for place in &places {
+			if let Some(name) = &place.name {
+				found.named.push(Constant { value: value.clone(), name: name.clone(), place: place.clone() });
+			}
+		}
 		for (name, finding) in repeated_constants(&places) {
 			found.constants.insert((value.clone(), name), finding);
 		}
@@ -556,6 +588,8 @@ fn message_of(macro_name: &str) -> Option<Message> {
 struct Definition {
 	/// Whether code outside its module can name it (`pub`, `pub(crate)` and the like).
 	public: bool,
+	/// Whether another crate can, if it can reach it.
+	exported: bool,
 	/// Whether its whole value is one string literal, so it is a name for that string (an entry in a table isn't).
 	named: bool,
 	/// Its name, if it is a name for the string that its author chose: a trait chooses its constants' names, and `_` is none.
@@ -564,6 +598,10 @@ struct Definition {
 
 struct Finder<'a> {
 	file: &'a Path,
+	/// What other crates can name in the library.
+	exports: &'a Exports,
+	/// The module being visited in the library: none in a binary, nor where an item has no path of its own, as in a function.
+	in_library: Option<Vec<String>>,
 	/// The module the file is, and its settings.
 	module: Vec<String>,
 	settings: Resolved,
@@ -607,6 +645,12 @@ impl Finder<'_> {
 		(self.unit, self.join_next) = outer;
 	}
 
+	/// The path by which other crates name the constant being visited, if they can.
+	fn exported_path(&self) -> Option<Vec<String>> {
+		let definition = self.definition.as_ref().filter(|d| d.exported)?;
+		self.exports.path_of(self.in_library.as_ref()?, definition.name.as_ref()?)
+	}
+
 	/// Counts a literal, if it is a string or a byte string and its value is one that is checked.
 	fn record(&mut self, literal: &syn::Lit, span: proc_macro2::Span, kind: Kind) {
 		let Some(value) = Value::of(literal) else { return };
@@ -628,6 +672,7 @@ impl Finder<'_> {
 			public: self.definition.as_ref().is_some_and(|d| d.public),
 			named: self.definition.as_ref().is_some_and(|d| d.named),
 			name: self.definition.as_ref().and_then(|d| d.name.clone()),
+			exported: self.exported_path(),
 			binary: self.binary.clone(),
 		};
 		self.seen.entry(value).or_default().push(place);
@@ -646,11 +691,11 @@ impl Finder<'_> {
 		}
 	}
 
-	/// Visit a constant or static. `name` is none if a trait chose it.
-	fn in_definition(&mut self, public: bool, name: Option<&syn::Ident>, value: Option<&syn::Expr>, visit: impl FnOnce(&mut Self)) {
+	/// Visit a constant or static. `name` is none if a trait chose it, and `vis` if it is the trait's own.
+	fn in_definition(&mut self, vis: Option<&syn::Visibility>, name: Option<&syn::Ident>, value: Option<&syn::Expr>, visit: impl FnOnce(&mut Self)) {
 		let named = value.is_some_and(is_str_literal);
 		let name = name.filter(|_| named).map(ToString::to_string).filter(|name| name != "_");
-		let outer = self.definition.replace(Definition { public, named, name });
+		let outer = self.definition.replace(Definition { public: vis.is_none_or(is_public), exported: vis.is_some_and(is_exported), named, name });
 		visit(self);
 		self.definition = outer;
 	}
@@ -832,31 +877,38 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 	fn visit_abi(&mut self, _: &'ast syn::Abi) {}
 
 	fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-		self.in_definition(is_public(&item.vis), Some(&item.ident), Some(&item.expr), |f| visit::visit_item_const(f, item));
+		self.in_definition(Some(&item.vis), Some(&item.ident), Some(&item.expr), |f| visit::visit_item_const(f, item));
 	}
 
 	fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-		self.in_definition(is_public(&item.vis), Some(&item.ident), Some(&item.expr), |f| visit::visit_item_static(f, item));
+		self.in_definition(Some(&item.vis), Some(&item.ident), Some(&item.expr), |f| visit::visit_item_static(f, item));
 	}
 
 	fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
 		let name = (!self.in_trait_impl).then_some(&item.ident);
-		self.in_definition(is_public(&item.vis), name, Some(&item.expr), |f| visit::visit_impl_item_const(f, item));
+		self.in_definition(Some(&item.vis), name, Some(&item.expr), |f| visit::visit_impl_item_const(f, item));
 	}
 
 	fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
-		self.in_definition(true, None, item.default.as_ref().map(|(_, value)| value), |f| visit::visit_trait_item_const(f, item));
+		self.in_definition(None, None, item.default.as_ref().map(|(_, value)| value), |f| visit::visit_trait_item_const(f, item));
 	}
 
 	fn visit_item(&mut self, item: &'ast syn::Item) {
 		if is_test(item_attrs(item)) {
 			return;
 		}
+		let outer = self.in_library.clone();
+		match item {
+			syn::Item::Const(_) | syn::Item::Static(_) => {}
+			syn::Item::Mod(inner) => self.in_library.iter_mut().for_each(|path| path.push(inner.ident.to_string())),
+			_ => self.in_library = None,
+		}
 		// An item holding items gives each its own scope; any other item is a scope of its own.
 		match item {
 			syn::Item::Mod(_) | syn::Item::Impl(_) | syn::Item::Trait(_) | syn::Item::ForeignMod(_) => visit::visit_item(self, item),
 			_ => self.in_scope(|f| visit::visit_item(f, item)),
 		}
+		self.in_library = outer;
 	}
 
 	fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
