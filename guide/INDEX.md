@@ -2,7 +2,7 @@
 
 What Rust adds to the [black style guide](https://github.com/Brendan-Black/black) (`~/github/black/INDEX.md`). Each
 file here sits at the same path as the rule it adds to; read it alongside that rule, only when the rule is in play.
-A rule with no file here applies as written.
+A rule with no file here applies as written, and a file whose rule is Rust's own says so.
 
 | File | Adds |
 |---|---|
@@ -12,18 +12,22 @@ A rule with no file here applies as written.
 | [conventions/design/no-chained-interfaces](conventions/design/no-chained-interfaces.md) | supertraits |
 | [conventions/design/restrictive-defaults](conventions/design/restrictive-defaults.md) | private and immutable already; `pub(crate)`, sealed traits, `#[non_exhaustive]` |
 | [conventions/design/constructor-injection](conventions/design/constructor-injection.md) | `new(dep)` or a parameter; no global statics for dependencies |
+| [conventions/values/bytes-not-text](conventions/values/bytes-not-text.md) | paths and file contents stay bytes; lossy conversion is for display (a rule of Rust's own) |
 | [conventions/values/nulls](conventions/values/nulls.md) | no null: `Option` everywhere; `Option<Option<T>>` |
 | [conventions/values/magic-strings](conventions/values/magic-strings.md) | enums, `const` in a module |
 | [conventions/values/typed-strings](conventions/values/typed-strings.md) | a newtype with a private field, `FromStr`, serde `try_from` |
 | [conventions/values/trusted-path](conventions/values/trusted-path.md) | `pub(crate) fn trusted`, not `unsafe` |
 | [conventions/values/debug-strings](conventions/values/debug-strings.md) | `Debug` is debug output; `Display` only for small wrappers and errors |
 | [correctness/values/secrets-in-logs](correctness/values/secrets-in-logs.md) | derived `Debug` prints every field |
-| [correctness/values/no-markup-from-strings](correctness/values/no-markup-from-strings.md) | `format!` is concatenation; `Command::arg` |
+| [correctness/values/no-markup-from-strings](correctness/values/no-markup-from-strings.md) | `format!` is concatenation; `Command::arg`; one writer for the terminal |
 | [correctness/errors/dont-swallow](correctness/errors/dont-swallow.md) | `let _ =`, `.ok()`, `if let Ok`; `?` with context; one form for an error dropped on purpose |
 | [conventions/errors/expected-failures](conventions/errors/expected-failures.md) | enums and `Result`; panics are for bugs |
 | [conventions/errors/messages-for-debuggers](conventions/errors/messages-for-debuggers.md) | `expect("why")`, not `unwrap()` |
 | [conventions/errors/messages-for-callers](conventions/errors/messages-for-callers.md) | `ErrorCode` enum |
-| [correctness/errors/nothing-half-done](correctness/errors/nothing-half-done.md) | write a temporary file, then `fs::rename`; flush the directory too |
+| [correctness/errors/nothing-half-done](correctness/errors/nothing-half-done.md) | write a temporary file, then `fs::rename`; flush the directory too; permissions, `hard_link`, and why `Drop` isn't enough |
+| [correctness/errors/look-again](correctness/errors/look-again.md) | `try_exists`, `create_new`; ask the handle, not the path |
+| [correctness/values/bound-input](correctness/values/bound-input.md) | `Read::take`, checked arithmetic, recursion, `get` |
+| [correctness/values/compare-identity](correctness/values/compare-identity.md) | device and inode; `canonicalize`; `to_lowercase` |
 | [correctness/values/monotonic-time](correctness/values/monotonic-time.md) | `Instant`, not `SystemTime` |
 | [conventions/testing/self-contained](conventions/testing/self-contained.md) | no `thread::sleep`, tests run in parallel, `set_var` |
 | [conventions/testing/pseudos](conventions/testing/pseudos.md) | a pseudo behind a trait |
@@ -41,6 +45,9 @@ with `check.command = "clippy"`.
 | Don't swallow errors (correctness) | `unused_must_use = "forbid"`: an ignored `Result` is an error no `#[allow]` lifts; Clippy's `let_underscore_must_use`; `cargo black check`: `drop(call())` and a `match` that does nothing with a `Result` are errors ([README](../README.md#discarded-results)) |
 | A reason for every lint relaxed | Clippy's `allow_attributes_without_reason` |
 | Messages for the person debugging | Clippy's `unwrap_used` (tests may unwrap) |
+| Memory safety doesn't rest on people | `unsafe_code`, with `#[expect]` and a reason where it must be used |
+| One writer for the terminal | Clippy's `print_stdout` and `print_stderr` |
+| Everything from outside has a limit | `cargo black check`: a whole file or stream read without `.take(..)` or a `// no limit: ` reason is a warning; `unbounded-reads` changes the level ([README](../README.md#unbounded-reads)) |
 | No null across boundaries | The language: there is no null |
 | Exhaustive handling of outcomes | The compiler: `match` on an enum |
 | Name magic strings | `cargo black check`: a string or byte string value written twice in a package's non-test code is an error, and so is a constant defined twice with one name and value; `magic-strings`, `magic-strings-elsewhere`, `magic-strings-whitespace` and `magic-strings-proximity` change that ([README](../README.md#magic-strings)) |
