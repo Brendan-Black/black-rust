@@ -3,7 +3,8 @@
 //! two ways round that form which no lint sees: `drop(<call>)`, and a `match` on a `Result` that does nothing with it.
 //!
 //! It reads the syntax alone, so it can't tell a `drop(<call>)` that discards a `Result` from one that discards anything
-//! else. Both are reported: `let _ = <call>;` does the same, and there Clippy, which knows the type, decides.
+//! else. Both are reported, but for a few calls that never return a `Result` in the standard library ([`gives_no_result`]):
+//! `let _ = <call>;` does the same, and there Clippy, which knows the type, decides.
 
 use std::path::PathBuf;
 
@@ -60,8 +61,9 @@ impl<'ast> Visit<'ast> for Finder {
 
 	fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
 		if let syn::Expr::Path(function) = &*call.func
-			&& is_drop(&function.path)
-			&& matches!(call.args.first(), Some(syn::Expr::Call(_) | syn::Expr::MethodCall(_)))
+			&& is_one_of(&function.path, &DROP_PATHS)
+			&& let Some(dropped @ (syn::Expr::Call(_) | syn::Expr::MethodCall(_))) = call.args.first()
+			&& !gives_no_result(dropped)
 			&& let Some(first) = function.path.segments.first()
 		{
 			self.found.push((Kind::Drop, first.ident.span()));
@@ -81,8 +83,28 @@ impl<'ast> Visit<'ast> for Finder {
 /// The paths of the standard library's `drop`.
 const DROP_PATHS: [&[&str]; 4] = [&["drop"], &["mem", "drop"], &["std", "mem", "drop"], &["core", "mem", "drop"]];
 
-fn is_drop(path: &syn::Path) -> bool {
-	DROP_PATHS.iter().any(|names| path.segments.len() == names.len() && path.segments.iter().zip(*names).all(|(segment, name)| segment.ident == name))
+fn is_one_of(path: &syn::Path, paths: &[&[&str]]) -> bool {
+	paths.iter().any(|names| path.segments.len() == names.len() && path.segments.iter().zip(*names).all(|(segment, name)| segment.ident == name))
+}
+
+/// The methods whose value, in the standard library, is never a `Result`, with no arguments: they take something out of a
+/// collection, an `Option` or a `Cell`. Only names that mean this nearly everywhere belong here: not `next`, which gives
+/// an `Option` of a `Result` where the iterator reads something (`lines`, `read_dir`), nor `remove`, which can fail in many libraries.
+const TAKING_METHODS: [&str; 6] = ["pop", "pop_front", "pop_back", "pop_first", "pop_last", "take"];
+/// The method that empties a collection, or a range of it, which is its argument.
+const DRAIN: &str = "drain";
+/// The paths of `mem::take`, whose value has a `Default`, which `Result` lacks.
+const MEM_TAKE_PATHS: [&[&str]; 3] = [&["mem", "take"], &["std", "mem", "take"], &["core", "mem", "take"]];
+
+/// Whether the syntax shows that a call's value is no `Result`.
+fn gives_no_result(call: &syn::Expr) -> bool {
+	match call {
+		syn::Expr::MethodCall(call) => {
+			(call.args.is_empty() && TAKING_METHODS.iter().any(|name| call.method == name)) || (call.args.len() < 2 && call.method == DRAIN)
+		}
+		syn::Expr::Call(call) => matches!(&*call.func, syn::Expr::Path(function) if is_one_of(&function.path, &MEM_TAKE_PATHS)),
+		_ => false,
+	}
 }
 
 /// Whether an arm's body does nothing: `{}` or `()`.
@@ -147,6 +169,42 @@ mod tests {
 			["drop(x);", "drop(self.lock);", "drop(g()?);", "r.map(drop);", "r.map_or_else(drop, g);", "self.drop(g());", "pool::drop(g());", "let _ = g();"]
 		{
 			assert_eq!(in_body(body), [], "{body}");
+		}
+	}
+
+	#[test]
+	fn dropping_what_is_plainly_no_result_is_not_reported() {
+		for body in [
+			"drop(parts.pop());",
+			"drop(self.child.stdin.take());",
+			"drop(queue.pop_front());",
+			"drop(line.drain(..3));",
+			"drop(seen.drain());",
+			"drop(mem::take(&mut self.buffer));",
+			"std::mem::drop(std::mem::take(&mut a));",
+		] {
+			assert_eq!(in_body(body), [], "{body}");
+		}
+	}
+
+	#[test]
+	fn dropping_what_may_be_a_result_is_reported() {
+		for body in [
+			"drop(lines.next());",
+			"drop(m.lock());",
+			"drop(thread.join());",
+			"drop(child.kill());",
+			"drop(child.wait());",
+			"drop(fs.remove_file(p));",
+			"drop(entries.remove(0));",
+			"drop(mem::replace(&mut last, Ok(())));",
+			// Of another shape than the standard library's.
+			"drop(file.take(3));",
+			"drop(queue.pop(timeout));",
+			"drop(take(&mut a));",
+			"drop(parts.pop().transpose());",
+		] {
+			assert_eq!(in_body(body), [Kind::Drop], "{body}");
 		}
 	}
 

@@ -156,8 +156,16 @@ reports two of them, in a package's non-test code, as errors:
 - **A `match` that does nothing with a `Result`**: every arm is empty (`{}` or `()`) and has no guard, as in
   `match f() { Ok(()) | Err(_) => {} }`. A comment in the arm doesn't change that; the reason goes in the `#[expect]`.
 
-The check reads the syntax, not the types, so it also reports a `drop(<call>)` whose value isn't a `Result`
-(`drop(parts.pop())`). `let _ = parts.pop();` does the same, and Clippy asks for no reason there. There is no setting.
+The check reads the syntax, not the types, so it also reports most calls whose value isn't a `Result`:
+`let _ = <call>;` does the same, and Clippy asks for no reason there. It passes over the few that never return one in
+the standard library:
+
+- `.pop()`, `.pop_front()`, `.pop_back()`, `.pop_first()`, `.pop_last()` and `.take()`, with no arguments
+- `.drain()` and `.drain(range)`
+- `mem::take(..)`
+
+`.next()` isn't among them, as an iterator that reads something (`lines()`, `read_dir(..)`) gives an `Option` of a
+`Result`, nor is `.remove(..)`, which can fail in many libraries. There is no setting.
 
 ## Printing
 
