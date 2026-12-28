@@ -49,8 +49,9 @@ table, so a project's own lint settings there are replaced. To relax a lint in o
 = "...")]` on the item (any lint but the `forbid` ones). To change a rule everywhere, change it here and release.
 
 `sync` puts the version right after the last `[package.*]` table (`[workspace.*]` in a workspace, with the
-workspace's lints after it), and the lints at the end of `Cargo.toml`, wherever they were before. Each table stays
-with the others under its key, as TOML linters such as Tombi want, and the output is the same however often `sync`
+workspace's lints after it), and the lints at the end of `Cargo.toml`, wherever they were before. In a workspace's
+packages it moves the `[package.metadata.black...]` tables, with their comments, to the same place. Each table stays with
+the others under its key, as TOML linters such as Tombi want, and the output is the same however often `sync`
 runs; that's what `check` compares against.
 
 ## Magic strings

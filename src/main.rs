@@ -399,18 +399,39 @@ fn synced_root(doc: DocumentMut, path: &Path) -> Result<String, String> {
 	}
 	if owner == PACKAGE_BLACK {
 		let block = format!("[{PACKAGE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{LINTS}");
-		return replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], &block);
+		return replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], parse_block(&block)?);
 	}
 	// The lints are declared once, for the workspace; every package, the root's included, inherits them.
 	let block = format!("[{WORKSPACE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{}", LINTS.replace("[lints.", "[workspace.lints."));
-	let contents = replace_sections(doc, &[WORKSPACE_BLACK, "workspace.lints"], &block)?;
+	let contents = replace_sections(doc, &[WORKSPACE_BLACK, "workspace.lints"], parse_block(&block)?)?;
 	let doc = parse(&contents, path)?;
 	if doc.contains_key("package") { synced_member(doc) } else { Ok(contents) }
 }
 
-/// A workspace member's manifest as the standards want it: inheriting the workspace's lints.
+/// A workspace member's manifest as the standards want it: inheriting the workspace's lints, and with its settings for the
+/// checks, which are the project's and stay as they are written, after its other `[package.*]` tables.
 fn synced_member(doc: DocumentMut) -> Result<String, String> {
-	replace_sections(doc, &[LINTS_TABLE], INHERIT_LINTS)
+	let mut block = parse_block(INHERIT_LINTS)?;
+	let settings = match item_at(&doc, PACKAGE_BLACK) {
+		Some(Item::Table(black)) if can_move(black) => black.clone(),
+		_ => return replace_sections(doc, &[LINTS_TABLE], block),
+	};
+	let mut parent = block.as_table_mut();
+	let (path, last) = PACKAGE_BLACK.rsplit_once('.').ok_or("the settings' table has no parent")?;
+	for key in path.split('.') {
+		parent = table_in(parent, &Key::new(key)).ok_or("the settings' table has a parent that isn't a table")?;
+	}
+	parent.insert(last, Item::Table(settings));
+	replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], block)
+}
+
+/// Whether a table can be put elsewhere in the manifest: not one written as dotted keys of another (`metadata.black.x = 1`),
+/// nor one with an array of tables in it, which no setting is.
+fn can_move(table: &Table) -> bool {
+	fn has_array(table: &Table) -> bool {
+		table.iter().any(|(_, item)| item.is_array_of_tables() || item.as_table().is_some_and(has_array))
+	}
+	!table.is_dotted() && !has_array(table)
 }
 
 /// A package's manifest, by its file name.
@@ -445,22 +466,36 @@ fn parse(text: &str, path: &Path) -> Result<DocumentMut, String> {
 	text.parse().map_err(|e| format!("parsing {}: {e}", path.display()))
 }
 
+/// Tables that cargo black writes.
+fn parse_block(text: &str) -> Result<DocumentMut, String> {
+	text.parse().map_err(|e| format!("the settings cargo black writes aren't TOML: {e}"))
+}
+
+/// The table under `key` in `parent`, made if it isn't there, without a header of its own. None if `key` is something else.
+fn table_in<'a>(parent: &'a mut Table, key: &Key) -> Option<&'a mut Table> {
+	let item = parent.entry_format(key).or_insert_with(|| {
+		let mut implicit = Table::new();
+		implicit.set_implicit(true);
+		Item::Table(implicit)
+	});
+	item.as_table_mut()
+}
+
 /// Removes each dotted section from the manifest and puts the tables of `block` in their place, in the block's order:
 /// each right after the last table under the same top-level key (`[package.metadata.black]` after `[package]` and the
 /// other `[package.*]` tables), or at the end if there is none (`[lints.*]`). Tables under one key stay together, as
 /// TOML linters such as Tombi want. Where a table goes depends only on the rest of the manifest, so the result is the
 /// same however often it is applied, and check can compare against it.
-fn replace_sections(mut doc: DocumentMut, sections: &[&str], block: &str) -> Result<String, String> {
+fn replace_sections(mut doc: DocumentMut, sections: &[&str], mut block: DocumentMut) -> Result<String, String> {
 	for section in sections {
 		remove(doc.as_table_mut(), &section.split('.').collect::<Vec<_>>());
 	}
-	let mut block: DocumentMut = block.parse().map_err(|e| format!("the settings cargo black writes aren't TOML: {e}"))?;
 	// The block's tables with headers, in its order, each without the tables below it, which come in their own turn.
 	let mut placed: Vec<(isize, Vec<Key>, Table)> = Vec::new();
 	each_table(block.as_table_mut(), &mut Vec::new(), &mut |path, table| {
 		if let (false, false, Some(position)) = (path.is_empty(), table.is_implicit() || table.is_dotted(), table.position()) {
 			let mut own = table.clone();
-			own.retain(|_, item| !item.is_table() && !item.is_array_of_tables());
+			own.retain(|_, item| item.as_table().is_none_or(Table::is_dotted) && !item.is_array_of_tables());
 			placed.push((position, path.to_vec(), own));
 		}
 	});
@@ -494,12 +529,7 @@ fn replace_sections(mut doc: DocumentMut, sections: &[&str], block: &str) -> Res
 		}
 		let mut parent = doc.as_table_mut();
 		for key in parents {
-			let item = parent.entry_format(key).or_insert_with(|| {
-				let mut implicit = Table::new();
-				implicit.set_implicit(true);
-				Item::Table(implicit)
-			});
-			parent = item.as_table_mut().ok_or_else(|| format!("[{}] would go in {key}, which isn't a table", dotted(&path)))?;
+			parent = table_in(parent, key).ok_or_else(|| format!("[{}] would go in {key}, which isn't a table", dotted(&path)))?;
 		}
 		// Something already there (only the tables below it) is kept, below the block's table.
 		if let Some(Item::Table(existing)) = parent.remove(last.get()) {
@@ -640,6 +670,49 @@ mod tests {
 		let doc = parse(&format!("[t]\n{} = \"no\"\n", unbounded_reads::SETTING), Path::new(MANIFEST)).unwrap();
 		let failed = settings_in(doc.get("t"), "t").unwrap_err();
 		assert!(failed.starts_with("t: unbounded-reads is \"no\""), "{failed}");
+	}
+
+	/// A member's manifest after sync, checked to be what a second sync leaves it as.
+	fn synced_as_member(text: &str) -> String {
+		let path = Path::new(MANIFEST);
+		let once = synced_member(parse(text, path).unwrap()).unwrap();
+		assert_eq!(synced_member(parse(&once, path).unwrap()).unwrap(), once, "a second sync changed it");
+		once
+	}
+
+	#[test]
+	fn a_members_settings_go_after_its_package_with_their_comments() {
+		let modules = "# Texts for people.\n[package.metadata.black.modules.\"messages::web\"]\nmagic-strings = \"allow\" # all of them\n";
+		let own = "[package.metadata.black]\n# Ours.\nmagic-strings = \"warn\"\n";
+		let rest = "# Why.\n[features]\ntesting = []\n\n[[test]]\nname = \"t\"\n";
+		let want = |settings: &str| format!("{PACKAGE}\n{settings}\n{rest}\n{INHERIT_LINTS}");
+		// A module's table alone, and with the package's own, wherever they were.
+		assert_eq!(synced_as_member(&format!("{PACKAGE}\n{rest}\n{modules}\n{INHERIT_LINTS}")), want(modules));
+		let both = format!("{own}\n{modules}");
+		assert_eq!(synced_as_member(&format!("{PACKAGE}\n{rest}\n{both}")), want(&both));
+		assert_eq!(synced_as_member(&format!("{PACKAGE}\n{own}\n{rest}\n{modules}")), want(&both));
+		assert_eq!(synced_as_member(&want(&both)), want(&both));
+		// After the package's other tables.
+		let docs = "[package.metadata.docs.rs]\nall-features = true\n";
+		assert_eq!(synced_as_member(&format!("{PACKAGE}\n{docs}\n{rest}\n{modules}")), format!("{PACKAGE}\n{docs}\n{modules}\n{rest}\n{INHERIT_LINTS}"));
+		// Dotted keys in the table stay in it.
+		let dotted = "[package.metadata.black]\nmodules.\"cli\".magic-strings = \"warn\"\n";
+		assert_eq!(synced_as_member(&format!("{PACKAGE}\n{rest}\n{dotted}")), want(dotted));
+	}
+
+	#[test]
+	fn a_members_other_tables_and_forms_stay_where_they_are() {
+		for settings in [
+			// Not cargo black's.
+			"[package.metadata.docs.rs]\nall-features = true\n",
+			// No table of its own to move.
+			"[package.metadata]\nblack.magic-strings = \"warn\"\n",
+			"[package.metadata]\nblack = { magic-strings = \"warn\" }\n",
+			"[[package.metadata.black.other]]\na = 1\n\n[[package.metadata.black.other]]\na = 2\n",
+		] {
+			let manifest = format!("{PACKAGE}\n[dependencies]\n\n{settings}\n{INHERIT_LINTS}");
+			assert_eq!(synced_as_member(&manifest), manifest);
+		}
 	}
 
 	#[test]
