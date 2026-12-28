@@ -5,8 +5,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A source file: its path, and its syntax.
-pub type Source = (PathBuf, syn::File);
+/// A source file: its path, its text (for the comments, which the syntax leaves out), and its syntax.
+pub struct Source {
+	pub path: PathBuf,
+	pub text: String,
+	pub syntax: syn::File,
+}
 
 /// The package's non-test source files, sorted by path. An item marked as test code inside one is still there: a check
 /// passes over it by [`is_test`].
@@ -24,9 +28,9 @@ pub fn sources(package_dir: &Path) -> Result<Vec<Source>, String> {
 		}
 		let syntax = syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
 		out_of_line_tests(&syntax.items, &module_dir(&file), file.parent().unwrap_or(Path::new("")), &mut test_modules);
-		parsed.push((file, syntax));
+		parsed.push(Source { path: file, text, syntax });
 	}
-	parsed.retain(|(file, _)| !test_modules.iter().any(|m| file.starts_with(m)));
+	parsed.retain(|source| !test_modules.iter().any(|m| source.path.starts_with(m)));
 	Ok(parsed)
 }
 

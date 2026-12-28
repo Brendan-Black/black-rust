@@ -171,6 +171,8 @@ pub struct Settings {
 	pub elsewhere: Option<Level>,
 	pub whitespace: Option<bool>,
 	pub proximity: Option<Proximity>,
+	/// The level of the unbounded-read check, which shares these tables.
+	pub unbounded_reads: Option<Level>,
 }
 
 impl Settings {
@@ -181,6 +183,7 @@ impl Settings {
 			elsewhere: self.elsewhere.or(outer.elsewhere),
 			whitespace: self.whitespace.or(outer.whitespace),
 			proximity: self.proximity.or(outer.proximity),
+			unbounded_reads: self.unbounded_reads.or(outer.unbounded_reads),
 		}
 	}
 }
@@ -211,14 +214,20 @@ impl Policy {
 		Self { package, modules }
 	}
 
-	/// The settings for a module: its longest matching table's, then shorter ones', then the package's, then the defaults.
-	fn resolve(&self, module: &[String]) -> Resolved {
+	/// A module's settings: its longest matching table's, then shorter ones', then the package's.
+	pub fn settings_for(&self, module: &[String]) -> Settings {
 		let mut settings = self.package;
 		for (path, table) in &self.modules {
 			if module.starts_with(path) {
 				settings = table.or(settings);
 			}
 		}
+		settings
+	}
+
+	/// The settings for a module, with the defaults for what none of its tables says.
+	fn resolve(&self, module: &[String]) -> Resolved {
+		let settings = self.settings_for(module);
 		let level = settings.level.unwrap_or(Level::Deny);
 		Resolved {
 			level,
@@ -236,7 +245,7 @@ fn module_path_of(path: &str) -> Vec<String> {
 
 /// A file's module path, from where it is in the package: `src/cli/log.rs` and `src/cli/log/mod.rs` are `cli::log`;
 /// `src/lib.rs`, `src/main.rs`, a binary in `src/bin/` and `build.rs` are the crate root.
-fn module_of(package_dir: &Path, file: &Path) -> Vec<String> {
+pub fn module_of(package_dir: &Path, file: &Path) -> Vec<String> {
 	let relative = file.strip_prefix(package_dir).unwrap_or(file);
 	let mut parts: Vec<String> = relative.with_extension("").components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
 	if parts.first().is_some_and(|p| p == "src") {
@@ -313,10 +322,10 @@ pub struct Findings {
 
 /// What to report in the package's non-test code.
 pub fn findings(package_dir: &Path, parsed: &[Source], policy: &Policy) -> Findings {
-	let messages = MessageParams::of(&parsed.iter().map(|(_, syntax)| syntax).collect::<Vec<_>>());
+	let messages = MessageParams::of(&parsed.iter().map(|source| &source.syntax).collect::<Vec<_>>());
 	let mut seen: BTreeMap<Value, Vec<Place>> = BTreeMap::new();
 	let mut counters = Counters::default();
-	for (file, syntax) in parsed {
+	for Source { path: file, syntax, .. } in parsed {
 		let module = module_of(package_dir, file);
 		let binary = is_binary_root(package_dir, file).then(|| file.clone());
 		let settings = policy.resolve(&module);
@@ -851,7 +860,8 @@ mod tests {
 	use super::*;
 
 	fn findings_with(files: &[(&str, &str)], package: Settings, modules: Vec<(&str, Settings)>) -> Findings {
-		let parsed: Vec<Source> = files.iter().map(|(path, text)| (PathBuf::from(path), syn::parse_file(text).unwrap())).collect();
+		let parsed: Vec<Source> =
+			files.iter().map(|(path, text)| Source { path: PathBuf::from(path), text: (*text).to_owned(), syntax: syn::parse_file(text).unwrap() }).collect();
 		let policy = Policy::new(package, modules.into_iter().map(|(path, s)| (path.to_owned(), s)).collect());
 		findings(Path::new(""), &parsed, &policy)
 	}

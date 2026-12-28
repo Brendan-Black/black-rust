@@ -30,7 +30,7 @@ pub struct Discard {
 /// Every discarded result in these files, in their order.
 pub fn discards(sources: &[Source]) -> Vec<Discard> {
 	let mut found = Vec::new();
-	for (file, syntax) in sources {
+	for Source { path: file, syntax, .. } in sources {
 		let mut finder = Finder { found: Vec::new() };
 		finder.visit_file(syntax);
 		found.extend(finder.found.into_iter().map(|(kind, span)| {
@@ -118,8 +118,12 @@ mod tests {
 		in_file(&format!("fn f() {{ {body} }}"))
 	}
 
+	fn source(text: &str) -> Source {
+		Source { path: PathBuf::from("src/a.rs"), text: text.to_owned(), syntax: syn::parse_file(text).unwrap() }
+	}
+
 	fn in_file(text: &str) -> Vec<Kind> {
-		discards(&[(PathBuf::from("src/a.rs"), syn::parse_file(text).unwrap())]).iter().map(|d| d.kind).collect()
+		discards(&[source(text)]).iter().map(|d| d.kind).collect()
 	}
 
 	#[test]
@@ -185,7 +189,7 @@ mod tests {
 
 	#[test]
 	fn a_discard_is_placed_where_it_starts() {
-		let found = discards(&[(PathBuf::from("src/a.rs"), syn::parse_file("fn f() {\n\tstd::mem::drop(g());\n}").unwrap())]);
+		let found = discards(&[source("fn f() {\n\tstd::mem::drop(g());\n}")]);
 		assert_eq!((found[0].line, found[0].column), (2, 2));
 	}
 }

@@ -18,6 +18,7 @@ mod console;
 mod discards;
 mod magic_strings;
 mod sources;
+mod unbounded_reads;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LINTS: &str = include_str!("../standards/lints.toml");
@@ -35,9 +36,9 @@ const USAGE: &str = "usage: cargo black <sync|check>
          and .vscode/settings.json if there is none
   check  fail if any of those differ from the standards, if cargo fmt would change anything, if cargo clippy warns,
          or if a package's non-test code has a string or byte string value in two literals, the same constant defined
-         twice (magic-strings), or a result discarded without `let _ =`
-         --warnings  also list the magic strings that only warn, not just how many there are";
-/// The `check` flag that lists the magic strings that only warn.
+         twice (magic-strings), a result discarded without `let _ =`, or a read with no limit (unbounded-reads)
+         --warnings  also list the findings that only warn, not just how many there are";
+/// The `check` flag that lists the findings that only warn.
 const WARNINGS_FLAG: &str = "--warnings";
 
 fn main() -> ExitCode {
@@ -92,6 +93,7 @@ impl Wanted {
 
 /// The file's contents, or None if there is no such file.
 fn read_if_there(path: &Path) -> Result<Option<String>, String> {
+	// no limit: the files of the project it is run on, whose build scripts and macros cargo black is about to run anyway.
 	match fs::read_to_string(path) {
 		Ok(text) => Ok(Some(text)),
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -122,7 +124,7 @@ fn sync(console: &mut Console) -> Result<bool, String> {
 	Ok(true)
 }
 
-/// `list_warnings`: list the magic strings that only warn, not just count them.
+/// `list_warnings`: list the findings that only warn, not just count them.
 fn check(list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 	let workspace = Workspace::find()?;
 	let mut ok = true;
@@ -150,11 +152,18 @@ fn check(list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 
 const WARNING_LABEL: &str = "warning";
 const ERROR_LABEL: &str = "error";
+/// The level of the unbounded-read check where no table sets it.
+const UNBOUNDED_READS_DEFAULT: magic_strings::Level = magic_strings::Level::Warn;
+/// Every setting of the source checks that a project may set, which sync carries over.
+const CHECK_SETTINGS: [&str; 5] =
+	[magic_strings::SETTING, magic_strings::ELSEWHERE_SETTING, magic_strings::WHITESPACE_SETTING, magic_strings::PROXIMITY_SETTING, unbounded_reads::SETTING];
 
 /// Runs the checks that read the source on each package's non-test code: magic strings, which are errors or warnings by the
-/// package's settings, and discarded results, which are errors. Says whether there were no errors.
+/// package's settings, discarded results, which are errors, and unbounded reads, by their setting. Says whether there were no
+/// errors.
 fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 	let mut unlisted = 0;
+	let mut unlisted_reads = 0;
 	use magic_strings::{Level, MODULES_TABLE, Policy};
 	let root = workspace.root_manifest()?;
 	let in_workspace = settings_in(item_at(&root, WORKSPACE_BLACK), &format!("[{WORKSPACE_BLACK}]"))?;
@@ -211,6 +220,21 @@ fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Conso
 			}
 			ok &= finding.level != Level::Deny;
 		}
+		for read in unbounded_reads::unbounded_reads(&sources) {
+			let module = magic_strings::module_of(dir, &read.file);
+			let level = policy.settings_for(&module).unbounded_reads.unwrap_or(UNBOUNDED_READS_DEFAULT);
+			if level == Level::Allow {
+				continue;
+			}
+			if level != Level::Deny && !list_warnings {
+				unlisted_reads += 1;
+				continue;
+			}
+			let label = if level == Level::Deny { ERROR_LABEL } else { WARNING_LABEL };
+			console.error(format_args!("{label}: unbounded `{}`: read through `.take(limit)`, or say why with `// no limit: <reason>`", read.read))?;
+			console.error(format_args!("  {}:{}:{}", relative(&read.file), read.line, read.column))?;
+			ok &= level != Level::Deny;
+		}
 		for discard in discards::discards(&sources) {
 			let what = match discard.kind {
 				discards::Kind::Drop => "`drop(..)` of a call: write `let _ = <call>;`",
@@ -230,10 +254,13 @@ fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Conso
 	if unlisted > 0 {
 		console.error(format_args!("{WARNING_LABEL}: {unlisted} more magic string(s) that only warn; `cargo black check {WARNINGS_FLAG}` lists them"))?;
 	}
+	if unlisted_reads > 0 {
+		console.error(format_args!("{WARNING_LABEL}: {unlisted_reads} unbounded read(s) that only warn; `cargo black check {WARNINGS_FLAG}` lists them"))?;
+	}
 	Ok(ok)
 }
 
-/// The magic-string settings in one table, if it is there; `place` names it in errors.
+/// The source checks' settings in one table, if it is there; `place` names it in errors.
 fn settings_in(table: Option<&toml_edit::Item>, place: &str) -> Result<magic_strings::Settings, String> {
 	use magic_strings::{ELSEWHERE_SETTING, Level, PROXIMITY_SETTING, Proximity, SETTING, Settings, WHITESPACE_SETTING};
 	let Some(table) = table else { return Ok(Settings::default()) };
@@ -252,6 +279,7 @@ fn settings_in(table: Option<&toml_edit::Item>, place: &str) -> Result<magic_str
 		elsewhere: text(ELSEWHERE_SETTING)?.map(|v| Level::parse(ELSEWHERE_SETTING, &v)).transpose().map_err(with_place)?,
 		whitespace: table.get(WHITESPACE_SETTING).map(|v| v.as_bool().ok_or_else(|| format!("{place}: {WHITESPACE_SETTING} isn't true or false"))).transpose()?,
 		proximity: text(PROXIMITY_SETTING)?.map(|v| Proximity::parse(&v)).transpose().map_err(with_place)?,
+		unbounded_reads: text(unbounded_reads::SETTING)?.map(|v| Level::parse(unbounded_reads::SETTING, &v)).transpose().map_err(with_place)?,
 	})
 }
 
@@ -362,13 +390,13 @@ impl Workspace {
 	}
 }
 
-/// The root manifest, at `path`, as the standards want it: the version, the project's magic-strings settings, and the
+/// The root manifest, at `path`, as the standards want it: the version, the project's settings for the checks, and the
 /// lints, or in a workspace the workspace's lints, which a root package inherits.
 fn synced_root(doc: DocumentMut, path: &Path) -> Result<String, String> {
 	let owner = owner(&doc);
-	// The project's own magic-strings settings live in the table sync rewrites, so they are carried over, as written.
+	// The project's own settings for the checks live in the table sync rewrites, so they are carried over, as written.
 	let mut level = String::new();
-	for key in [magic_strings::SETTING, magic_strings::ELSEWHERE_SETTING, magic_strings::WHITESPACE_SETTING, magic_strings::PROXIMITY_SETTING] {
+	for key in CHECK_SETTINGS {
 		if let Some(value) = black_item(&doc, owner, key).and_then(toml_edit::Item::as_value) {
 			level.push_str(&format!("{key} = {}\n", value.to_string().trim()));
 		}
@@ -610,6 +638,25 @@ mod tests {
 		);
 		assert!(synced.contains(&black), "{synced}");
 		assert!(synced.ends_with(&format!("\n\n{LINTS}")), "{synced}");
+	}
+
+	#[test]
+	fn the_unbounded_reads_setting_survives_sync() {
+		let setting = format!("{} = \"deny\"", unbounded_reads::SETTING);
+		let module = format!("[{PACKAGE_BLACK}.modules.\"cli\"]\n{} = \"allow\"", unbounded_reads::SETTING);
+		let package = synced(&format!("{PACKAGE}\n[{PACKAGE_BLACK}]\nversion = \"0.0.1\"\n{setting}\n\n{module}\n"));
+		assert!(package.contains(&format!("version = \"{VERSION}\"\n{setting}\n\n{module}\n")), "{package}");
+		let workspace = synced(&format!("[workspace]\n\n[{WORKSPACE_BLACK}]\n{setting}\n"));
+		assert!(workspace.contains(&format!("version = \"{VERSION}\"\n{setting}\n")), "{workspace}");
+	}
+
+	#[test]
+	fn a_table_sets_the_unbounded_reads_level() {
+		let doc = parse(&format!("[t]\n{} = \"deny\"\n", unbounded_reads::SETTING), Path::new(MANIFEST)).unwrap();
+		assert_eq!(settings_in(doc.get("t"), "t").unwrap().unbounded_reads, Some(magic_strings::Level::Deny));
+		let doc = parse(&format!("[t]\n{} = \"no\"\n", unbounded_reads::SETTING), Path::new(MANIFEST)).unwrap();
+		let failed = settings_in(doc.get("t"), "t").unwrap_err();
+		assert!(failed.starts_with("t: unbounded-reads is \"no\""), "{failed}");
 	}
 
 	#[test]
