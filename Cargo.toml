@@ -1,13 +1,13 @@
 [package]
 name = "cargo-black"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Keeps a Rust project on the black standards: layout, lints, editor settings."
 license = "MIT"
 repository = "https://github.com/Brendan-Black/black-rust"
 
 [package.metadata.black]
-version = "0.4.0"
+version = "0.5.0"
 
 [dependencies]
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }

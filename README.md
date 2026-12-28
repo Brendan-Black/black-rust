@@ -13,8 +13,12 @@ a Rust project, `cargo black` to install and check it, and the guide's Rust spec
 - **[`lints.toml`](standards/lints.toml).** rustc's and Clippy's defaults, which `check` fails on, plus the guide's
   rules a lint can hold. `unused_must_use` is `forbid`: [don't swallow
   errors](https://github.com/Brendan-Black/black/blob/master/correctness/errors/dont-swallow.md) is a correctness rule,
-  and `forbid` is the level no `#[allow]` can lift.
-- **[`clippy.toml`](standards/clippy.toml).** Tests may `unwrap()`.
+  and `forbid` is the level no `#[allow]` can lift. `unsafe_code` warns, as memory safety then rests on people: allow
+  it in one place, with `#[expect(unsafe_code, reason = "...")]`. `print_stdout` and `print_stderr` warn: `println!`
+  panics when the reader has gone (`tool | head`), and output from many places can't be escaped in one, so write
+  through one console type.
+- **[`clippy.toml`](standards/clippy.toml).** Tests may `unwrap()` and print. That covers `#[test]` functions and
+  `#[cfg(test)]` modules, not the helper functions of a file in `tests/`.
 - **[`editorconfig`](standards/editorconfig)** and **[`vscode-settings.json`](standards/vscode-settings.json).** The
   editor's side: tabs 2 wide, rust-analyzer formatting, and rust-analyzer checking with Clippy, so the editor warns
   exactly where the build fails.
@@ -35,7 +39,7 @@ cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.4.0   #
 | Command | What it does |
 |---|---|
 | `cargo black sync` | Writes `rustfmt.toml`, `clippy.toml` and `.editorconfig`, and puts the lints in `Cargo.toml` (`[workspace.lints]` in a workspace, with `lints.workspace = true` in each package). Creates `.vscode/settings.json` if there is none, or lists what to change in an existing one. |
-| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, or a [result discarded](#discarded-results) without `let _ =`. For CI and before a commit. |
+| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, a [result discarded](#discarded-results) without `let _ =`, or (by its setting) an [unbounded read](#unbounded-reads). For CI and before a commit. |
 
 The standards are compiled into `cargo black`, and `sync` records its version in `Cargo.toml`
 (`[package.metadata.black]` or `[workspace.metadata.black]`). `check` refuses to run with a different version, so a
@@ -155,3 +159,33 @@ reports two of them, in a package's non-test code, as errors:
 
 The check reads the syntax, not the types, so it also reports a `drop(<call>)` whose value isn't a `Result`
 (`drop(parts.pop())`). `let _ = parts.pop();` does the same, and Clippy asks for no reason there. There is no setting.
+
+## Unbounded reads
+
+A read that takes everything its source has gives whoever writes the source the size of the program's memory. `check`
+reports these in a package's non-test code:
+
+- `fs::read(..)`, `fs::read_to_string(..)` (also written `std::fs::...`) and `io::read_to_string(..)`
+- `.read_to_end(..)` and `.read_to_string(..)`
+
+A read passes when its reader is cut off by `.take(limit)` in the same chain of calls (`file.take(MAX).read_to_end(&mut
+buf)`), or when a comment says why it needs no limit: `// no limit: <reason>`, on a line of the read, or in the comment
+lines directly above the read or its statement.
+
+```rust
+// no limit: our own index, which this program wrote
+let index = fs::read(path)?;
+```
+
+The check reads the syntax, not the types. A limit set in an earlier statement isn't seen, a method of one of these
+names on any type counts, and a function imported by its own name (`use std::fs::read_to_string;`) or a read inside a
+macro's arguments isn't found.
+
+`unbounded-reads` sets the level: `"warn"` (default), `"deny"` or `"allow"`, in the same tables as the magic-string
+settings (the package's, the workspace's and a module's), and `sync` keeps it. Warnings are counted on one line;
+`cargo black check --warnings` lists them.
+
+```toml
+[package.metadata.black]
+unbounded-reads = "deny"
+```
