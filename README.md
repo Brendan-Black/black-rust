@@ -14,14 +14,13 @@ a Rust project, `cargo black` to install and check it, and the guide's Rust spec
   rules a lint can hold. `unused_must_use` is `forbid`: [don't swallow
   errors](https://github.com/Brendan-Black/black/blob/master/correctness/errors/dont-swallow.md) is a correctness rule,
   and `forbid` is the level no `#[allow]` can lift. `unsafe_code` warns, as memory safety then rests on people: allow
-  it in one place, with `#[expect(unsafe_code, reason = "...")]`. `print_stdout` and `print_stderr` warn: `println!`
-  panics when the reader has gone (`tool | head`), and output from many places can't be escaped in one, so write
-  through one console type.
-- **[`clippy.toml`](standards/clippy.toml).** Tests may `unwrap()` and print. That covers `#[test]` functions and
-  `#[cfg(test)]` modules, not the helper functions of a file in `tests/`.
+  it in one place, with `#[expect(unsafe_code, reason = "...")]`.
+- **[`clippy.toml`](standards/clippy.toml).** Tests may `unwrap()`. That covers `#[test]` functions and `#[cfg(test)]`
+  modules, not the helper functions of a file in `tests/`.
 - **[`editorconfig`](standards/editorconfig)** and **[`vscode-settings.json`](standards/vscode-settings.json).** The
   editor's side: tabs 2 wide, rust-analyzer formatting, and rust-analyzer checking with Clippy, so the editor warns
-  exactly where the build fails.
+  where Clippy fails the build. What `check` finds itself ([magic strings](#magic-strings), [discarded
+  results](#discarded-results), [printing](#printing) and the sections after it) the editor doesn't show.
 
 ## What rustfmt can't do
 
@@ -39,7 +38,7 @@ cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.4.0   #
 | Command | What it does |
 |---|---|
 | `cargo black sync` | Writes `rustfmt.toml`, `clippy.toml` and `.editorconfig`, and puts the lints in `Cargo.toml` (`[workspace.lints]` in a workspace, with `lints.workspace = true` in each package). Creates `.vscode/settings.json` if there is none, or lists what to change in an existing one. |
-| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, a [result discarded](#discarded-results) without `let _ =`, or (by its setting) an [unbounded read](#unbounded-reads). For CI and before a commit. |
+| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, a [result discarded](#discarded-results) without `let _ =`, a [print](#printing), or (by its setting) an [unbounded read](#unbounded-reads). For CI and before a commit. |
 
 The standards are compiled into `cargo black`, and `sync` records its version in `Cargo.toml`
 (`[package.metadata.black]` or `[workspace.metadata.black]`). `check` refuses to run with a different version, so a
@@ -159,6 +158,26 @@ reports two of them, in a package's non-test code, as errors:
 
 The check reads the syntax, not the types, so it also reports a `drop(<call>)` whose value isn't a `Result`
 (`drop(parts.pop())`). `let _ = parts.pop();` does the same, and Clippy asks for no reason there. There is no setting.
+
+## Printing
+
+`println!` panics when its reader has gone (`tool | head`), and output from many places can't be escaped in one, so a
+program writes to the terminal through one console type ([no markup from
+strings](guide/correctness/values/no-markup-from-strings.md)). `check` reports `print!`, `println!`, `eprint!`,
+`eprintln!` and `dbg!` in a package's non-test code, as errors. A print passes when a comment says why:
+`// may print: <reason>`, on a line of the call, or in the comment lines directly above the call or its statement.
+
+```rust
+// may print: the console isn't there yet, and this is the last thing the program does
+eprintln!("no terminal: {e}");
+```
+
+Tests, examples and benchmarks print as they like, their helper functions included. So does `build.rs` to standard
+output, which is how it talks to cargo. Clippy's `print_stdout` and `print_stderr` aren't used, as they report the
+helpers of a file in `tests/` and all of `examples/`. The price is that the editor doesn't show these, only `check`.
+
+The check reads the syntax, not what a macro expands to: a print among another macro's arguments is found, and so is
+one in the body of a `macro_rules!`, once, where it is written. There is no setting.
 
 ## Unbounded reads
 

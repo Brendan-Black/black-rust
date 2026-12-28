@@ -1,42 +1,76 @@
 //! `check` itself on a small package, at each level of a setting.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CARGO_BLACK: &str = env!("CARGO_BIN_EXE_cargo-black");
 
-/// Runs cargo black in the package and returns whether it passed, and what it said.
-fn black(package: &Path, args: &[&str]) -> (bool, String) {
-	let ran = Command::new(CARGO_BLACK).args(args).current_dir(package).env_remove("CARGO_TARGET_DIR").output().expect("cargo black was built for this test");
-	(ran.status.success(), String::from_utf8_lossy(&ran.stderr).into_owned())
+/// A package of its own, in a folder of the test's own.
+struct Package {
+	dir: PathBuf,
 }
 
-fn write(package: &Path, path: &str, contents: &str) {
-	fs::write(package.join(path), contents).expect("the test's own directory is writable");
+impl Package {
+	/// A package named `a`, with these files beside its manifest, each by its path.
+	fn new(folder: &str, files: &[(&str, &str)]) -> Self {
+		let package = Self { dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder) };
+		files.iter().for_each(|(path, contents)| package.write(path, contents));
+		package
+	}
+
+	fn write(&self, path: &str, contents: &str) {
+		let path = self.dir.join(path);
+		fs::create_dir_all(path.parent().expect("a file in the package has a folder")).expect("the test's own directory is writable");
+		fs::write(path, contents).expect("the test's own directory is writable");
+	}
+
+	/// Runs cargo black in the package and returns whether it passed, and what it said.
+	fn black(&self, args: &[&str]) -> (bool, String) {
+		let ran = Command::new(CARGO_BLACK).args(args).current_dir(&self.dir).env_remove("CARGO_TARGET_DIR").output().expect("cargo black was built for this test");
+		(ran.status.success(), String::from_utf8_lossy(&ran.stderr).into_owned())
+	}
+
+	/// Syncs the package with this at the end of its manifest, then runs `cargo black` with `args`.
+	fn check(&self, setting: &str, args: &[&str]) -> (bool, String) {
+		self.write("Cargo.toml", &format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n{setting}"));
+		let (synced, said) = self.black(&["sync"]);
+		assert!(synced, "{said}");
+		self.black(args)
+	}
+}
+
+/// Checks that `setting` gives a finding its level: `found` starts it, `at` is its place, and `counted` is the line for one
+/// that isn't listed.
+fn has_levels(package: &Package, setting: &str, found: &str, at: &str, counted: &str) {
+	let set = |level: &str| format!("\n[workspace.metadata.black]\n{setting} = \"{level}\"\n");
+	let (passed, said) = package.check("", &["check"]);
+	assert!(passed && said.contains(counted) && !said.contains(found), "{said}");
+	let (passed, said) = package.check("", &["check", "--warnings"]);
+	assert!(passed && said.contains(&format!("warning: {found}")) && said.contains(at), "{said}");
+	let (passed, said) = package.check(&set("deny"), &["check"]);
+	assert!(!passed && said.contains(&format!("error: {found}")), "{said}");
+	let (passed, said) = package.check(&set("allow"), &["check", "--warnings"]);
+	assert!(passed && !said.contains(found) && !said.contains(counted), "{said}");
 }
 
 #[test]
 fn unbounded_reads_at_each_level() {
-	let package = Path::new(env!("CARGO_TARGET_TMPDIR")).join("levels");
-	fs::create_dir_all(package.join("src")).unwrap();
-	let manifest = |setting: &str| format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n{setting}");
-	write(&package, "src/lib.rs", "/// Reads it.\npub fn f() -> std::io::Result<Vec<u8>> {\n\tstd::fs::read(\"a\")\n}\n");
-	let check = |setting: &str, args: &[&str]| {
-		write(&package, "Cargo.toml", &manifest(setting));
-		let (synced, said) = black(&package, &["sync"]);
-		assert!(synced, "{said}");
-		black(&package, args)
-	};
-	let found = "unbounded `fs::read`";
-	let counted = "1 unbounded read(s) that only warn";
+	let package = Package::new("levels", &[("src/lib.rs", "/// Reads it.\npub fn f() -> std::io::Result<Vec<u8>> {\n\tstd::fs::read(\"a\")\n}\n")]);
+	has_levels(&package, "unbounded-reads", "unbounded `fs::read`", "src/lib.rs:3:2", "1 unbounded read(s) that only warn");
+}
 
-	let (passed, said) = check("", &["check"]);
-	assert!(passed && said.contains(counted) && !said.contains(found), "{said}");
-	let (passed, said) = check("", &["check", "--warnings"]);
-	assert!(passed && said.contains(&format!("warning: {found}")) && said.contains("src/lib.rs:3:2"), "{said}");
-	let (passed, said) = check("\n[workspace.metadata.black]\nunbounded-reads = \"deny\"\n", &["check"]);
-	assert!(!passed && said.contains(&format!("error: {found}")), "{said}");
-	let (passed, said) = check("\n[workspace.metadata.black]\nunbounded-reads = \"allow\"\n", &["check", "--warnings"]);
-	assert!(passed && !said.contains("unbounded"), "{said}");
+#[test]
+fn printing_is_an_error_outside_test_code() {
+	let print = "/// Prints it.\npub fn f() {\n\tprintln!(\"a\");\n}\n";
+	let package = Package::new("prints", &[("src/lib.rs", print)]);
+	let (passed, said) = package.check("", &["check"]);
+	assert!(!passed && said.contains("error: `println!`") && said.contains("src/lib.rs:3:2"), "{said}");
+
+	// A helper beside the tests, and an example: neither Clippy nor cargo black minds.
+	let example = "fn main() {\n\tprintln!(\"a\");\n}\n";
+	let test = "fn helper() {\n\teprintln!(\"a\");\n}\n\n#[test]\nfn t() {\n\thelper();\n}\n";
+	let package = Package::new("prints_in_tests", &[("src/lib.rs", "\n"), ("tests/t.rs", test), ("examples/e.rs", example)]);
+	let (passed, said) = package.check("", &["check"]);
+	assert!(passed && !said.contains("may print"), "{said}");
 }

@@ -35,8 +35,8 @@ A rule with no file here applies as written, and a file whose rule is Rust's own
 
 ## Tools that hold the line
 
-`cargo black check` (see [the README](../README.md)) runs all of these; the editor shows the same through rust-analyzer
-with `check.command = "clippy"`.
+`cargo black check` (see [the README](../README.md)) runs all of these; the editor shows those of rustc and Clippy
+through rust-analyzer with `check.command = "clippy"`.
 
 | Rule | Tool |
 |---|---|
@@ -46,7 +46,7 @@ with `check.command = "clippy"`.
 | A reason for every lint relaxed | Clippy's `allow_attributes_without_reason` |
 | Messages for the person debugging | Clippy's `unwrap_used` (tests may unwrap) |
 | Memory safety doesn't rest on people | `unsafe_code`, with `#[expect]` and a reason where it must be used |
-| One writer for the terminal | Clippy's `print_stdout` and `print_stderr` |
+| One writer for the terminal | `cargo black check`: `println!` and its kin in non-test code, without a `// may print: ` reason, are errors; the editor doesn't show them ([README](../README.md#printing)) |
 | Everything from outside has a limit | `cargo black check`: a whole file or stream read without `.take(..)` or a `// no limit: ` reason is a warning; `unbounded-reads` changes the level ([README](../README.md#unbounded-reads)) |
 | No null across boundaries | The language: there is no null |
 | Exhaustive handling of outcomes | The compiler: `match` on an enum |

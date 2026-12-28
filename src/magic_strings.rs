@@ -34,6 +34,7 @@ use syn::visit::{self, Visit};
 
 mod message_params;
 
+use crate::prints::{TO_STDERR, TO_STDOUT};
 use crate::sources::{BIN_DIR, BUILD_SCRIPT, Source, impl_item_attrs, is_test, item_attrs};
 use message_params::MessageParams;
 
@@ -265,6 +266,17 @@ pub enum Kind {
 	Argument,
 	Definition,
 	Elsewhere,
+}
+
+impl Kind {
+	/// What the report calls it.
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Argument => "argument",
+			Self::Definition => "definition",
+			Self::Elsewhere => "elsewhere",
+		}
+	}
 }
 
 /// Where a literal is: its file, its 1-based line and column, its kind, and what it is in.
@@ -527,10 +539,10 @@ const LOG_MACROS: [&str; 6] = ["trace", "debug", "info", "warn", "error", "event
 
 fn message_of(macro_name: &str) -> Option<Message> {
 	match macro_name {
-		"format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic" | "unreachable" | "todo" | "unimplemented" | "compile_error"
-		| "anyhow" | "bail" => Some(Message::At(0)),
+		"format" | "format_args" | "panic" | "unreachable" | "todo" | "unimplemented" | "compile_error" | "anyhow" | "bail" => Some(Message::At(0)),
 		"write" | "writeln" | "assert" | "debug_assert" | "ensure" => Some(Message::At(1)),
 		"assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(Message::At(2)),
+		name if TO_STDOUT.contains(&name) || TO_STDERR.contains(&name) => Some(Message::At(0)),
 		name if LOG_MACROS.contains(&name) => Some(Message::FirstString),
 		_ => None,
 	}

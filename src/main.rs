@@ -13,10 +13,14 @@ use std::process::{Command, ExitCode};
 use toml_edit::{DocumentMut, Item, Key, Table};
 
 use console::Console;
+use report::{Check, Report};
 
 mod console;
 mod discards;
 mod magic_strings;
+mod prints;
+mod reasons;
+mod report;
 mod sources;
 mod unbounded_reads;
 
@@ -36,7 +40,7 @@ const USAGE: &str = "usage: cargo black <sync|check>
          and .vscode/settings.json if there is none
   check  fail if any of those differ from the standards, if cargo fmt would change anything, if cargo clippy warns,
          or if a package's non-test code has a string or byte string value in two literals, the same constant defined
-         twice (magic-strings), a result discarded without `let _ =`, or a read with no limit (unbounded-reads)
+         twice (magic-strings), a result discarded without `let _ =`, a print, or a read with no limit (unbounded-reads)
          --warnings  also list the findings that only warn, not just how many there are";
 /// The `check` flag that lists the findings that only warn.
 const WARNINGS_FLAG: &str = "--warnings";
@@ -150,114 +154,93 @@ fn check(list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 	Ok(ok)
 }
 
-const WARNING_LABEL: &str = "warning";
-const ERROR_LABEL: &str = "error";
 /// The level of the unbounded-read check where no table sets it.
 const UNBOUNDED_READS_DEFAULT: magic_strings::Level = magic_strings::Level::Warn;
 /// Every setting of the source checks that a project may set, which sync carries over.
 const CHECK_SETTINGS: [&str; 5] =
 	[magic_strings::SETTING, magic_strings::ELSEWHERE_SETTING, magic_strings::WHITESPACE_SETTING, magic_strings::PROXIMITY_SETTING, unbounded_reads::SETTING];
 
-/// Runs the checks that read the source on each package's non-test code: magic strings, which are errors or warnings by the
-/// package's settings, discarded results, which are errors, and unbounded reads, by their setting. Says whether there were no
+/// Runs the checks that read the source on each package's non-test code: magic strings and unbounded reads, which are errors
+/// or warnings by the package's settings, and discarded results and prints, which are errors. Says whether there were no
 /// errors.
 fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Console) -> Result<bool, String> {
-	let mut unlisted = 0;
-	let mut unlisted_reads = 0;
-	use magic_strings::{Level, MODULES_TABLE, Policy};
 	let root = workspace.root_manifest()?;
 	let in_workspace = settings_in(item_at(&root, WORKSPACE_BLACK), &format!("[{WORKSPACE_BLACK}]"))?;
-	let mut ok = true;
+	let mut report = Report::new(console, &workspace.root, list_warnings);
 	let mut discarded = false;
-	let relative = |file: &Path| file.strip_prefix(&workspace.root).unwrap_or(file).display().to_string();
 	for member in &workspace.members {
-		let manifest = read_manifest(member)?;
-		let black = item_at(&manifest, PACKAGE_BLACK);
-		// The package's own settings, else the workspace's, else the defaults; a module's table over its parent's.
-		let package = settings_in(black, &member.display().to_string())?.or(in_workspace);
-		let mut modules = Vec::new();
-		if let Some(tables) = black.and_then(|b| b.get(MODULES_TABLE)) {
-			let tables = tables.as_table_like().ok_or_else(|| format!("{}: [{PACKAGE_BLACK}.{MODULES_TABLE}] isn't a table", member.display()))?;
-			for (path, table) in tables.iter() {
-				modules.push((path.to_owned(), settings_in(Some(table), &format!("{} [{PACKAGE_BLACK}.{MODULES_TABLE}.\"{path}\"]", member.display()))?));
-			}
-		}
-		let policy = Policy::new(package, modules);
+		let policy = policy_of(member, in_workspace)?;
 		let dir = member.parent().ok_or("a package manifest has no directory")?;
 		let sources = sources::sources(dir)?;
-		let found = magic_strings::findings(dir, &sources, &policy);
-		let values = found.values.into_iter().map(|(value, finding)| {
-			let arguments = finding.places.iter().filter(|p| p.kind == magic_strings::Kind::Argument).count();
-			(format!("magic string {value} appears {} times, {arguments} as an argument: name it", finding.places.len()), finding)
-		});
-		let constants = found.constants.into_iter().map(|((value, name), finding)| {
-			(format!("constant {name} is defined {} times as {value}: keep one, visible to all its users", finding.places.len()), finding)
-		});
-		for (problem, finding) in values.chain(constants) {
-			// Errors are always listed; warnings, which don't fail the build, only on request, so they aren't a wall of text
-			// nobody reads on every run.
-			if finding.level != Level::Deny && !list_warnings {
-				unlisted += 1;
-				continue;
-			}
-			let label = if finding.level == Level::Deny { ERROR_LABEL } else { WARNING_LABEL };
-			console.error(format_args!("{label}: {problem} (black conventions/values/magic-strings)"))?;
-			let (shown, rest) = finding.triggering();
-			for place in shown {
-				let kind = match place.kind {
-					magic_strings::Kind::Argument => "argument",
-					magic_strings::Kind::Definition => "definition",
-					magic_strings::Kind::Elsewhere => "elsewhere",
-				};
-				console.error(format_args!("  {}:{}:{} ({kind})", relative(&place.file), place.line, place.column))?;
-			}
-			if !rest.is_empty() {
-				// Uses in files with no argument don't make it this level: listed by file, not one by one.
-				let mut files: BTreeMap<String, usize> = BTreeMap::new();
-				rest.iter().for_each(|p| *files.entry(relative(&p.file)).or_default() += 1);
-				let listed: Vec<String> = files.iter().map(|(file, n)| format!("{file} ({n})")).collect();
-				console.error(format_args!("  also, not passed as an argument there: {}", listed.join(", ")))?;
-			}
-			ok &= finding.level != Level::Deny;
-		}
+		report_magic_strings(magic_strings::findings(dir, &sources, &policy), &mut report)?;
 		for read in unbounded_reads::unbounded_reads(&sources) {
-			let module = magic_strings::module_of(dir, &read.file);
-			let level = policy.settings_for(&module).unbounded_reads.unwrap_or(UNBOUNDED_READS_DEFAULT);
-			if level == Level::Allow {
-				continue;
-			}
-			if level != Level::Deny && !list_warnings {
-				unlisted_reads += 1;
-				continue;
-			}
-			let label = if level == Level::Deny { ERROR_LABEL } else { WARNING_LABEL };
-			console.error(format_args!("{label}: unbounded `{}`: read through `.take(limit)`, or say why with `// no limit: <reason>`", read.read))?;
-			console.error(format_args!("  {}:{}:{}", relative(&read.file), read.line, read.column))?;
-			ok &= level != Level::Deny;
+			let level = policy.settings_for(&magic_strings::module_of(dir, &read.file)).unbounded_reads.unwrap_or(UNBOUNDED_READS_DEFAULT);
+			let place = report.place(&read.file, read.line, read.column);
+			let problem = format!("unbounded `{}`: read through `.take(limit)`, or say why with `// no limit: <reason>`", read.read);
+			report.finding(Check::UnboundedReads, level, problem, &[place])?;
 		}
 		for discard in discards::discards(&sources) {
 			let what = match discard.kind {
 				discards::Kind::Drop => "`drop(..)` of a call: write `let _ = <call>;`",
 				discards::Kind::EmptyMatch => "a `match` that does nothing with a result: write `let _ = <result>;`",
 			};
-			console.error(format_args!("{ERROR_LABEL}: {what} instead (black correctness/errors/dont-swallow)"))?;
-			console.error(format_args!("  {}:{}:{}", relative(&discard.file), discard.line, discard.column))?;
+			let place = report.place(&discard.file, discard.line, discard.column);
+			report.error(format_args!("{what} instead (black correctness/errors/dont-swallow)"), &[place])?;
 			discarded = true;
+		}
+		for print in prints::prints(dir, &sources) {
+			let place = report.place(&print.file, print.line, print.column);
+			let problem = format!("`{}!`: write through the program's one console type, or say why with `// may print: <reason>`", print.name);
+			report.error(format_args!("{problem} (black correctness/values/no-markup-from-strings)"), &[place])?;
 		}
 	}
 	if discarded {
-		console.error(format_args!(
-			"note: where what is discarded is a Result, or anything else that must be used, Clippy then asks why: #[expect(clippy::let_underscore_must_use, reason = \"...\")]"
-		))?;
-		ok = false;
+		report.note(
+			"where what is discarded is a Result, or anything else that must be used, Clippy then asks why: #[expect(clippy::let_underscore_must_use, reason = \"...\")]",
+		)?;
 	}
-	if unlisted > 0 {
-		console.error(format_args!("{WARNING_LABEL}: {unlisted} more magic string(s) that only warn; `cargo black check {WARNINGS_FLAG}` lists them"))?;
+	report.finish()
+}
+
+/// A package's settings for the source checks: its own, else the workspace's, else the defaults; a module's table over its
+/// parent's.
+fn policy_of(member: &Path, in_workspace: magic_strings::Settings) -> Result<magic_strings::Policy, String> {
+	use magic_strings::MODULES_TABLE;
+	let manifest = read_manifest(member)?;
+	let black = item_at(&manifest, PACKAGE_BLACK);
+	let package = settings_in(black, &member.display().to_string())?.or(in_workspace);
+	let mut modules = Vec::new();
+	if let Some(tables) = black.and_then(|b| b.get(MODULES_TABLE)) {
+		let tables = tables.as_table_like().ok_or_else(|| format!("{}: [{PACKAGE_BLACK}.{MODULES_TABLE}] isn't a table", member.display()))?;
+		for (path, table) in tables.iter() {
+			modules.push((path.to_owned(), settings_in(Some(table), &format!("{} [{PACKAGE_BLACK}.{MODULES_TABLE}.\"{path}\"]", member.display()))?));
+		}
 	}
-	if unlisted_reads > 0 {
-		console.error(format_args!("{WARNING_LABEL}: {unlisted_reads} unbounded read(s) that only warn; `cargo black check {WARNINGS_FLAG}` lists them"))?;
+	Ok(magic_strings::Policy::new(package, modules))
+}
+
+/// Reports a package's magic strings: the values written twice, then the constants defined twice.
+fn report_magic_strings(found: magic_strings::Findings, report: &mut Report) -> Result<(), String> {
+	let values = found.values.into_iter().map(|(value, finding)| {
+		let arguments = finding.places.iter().filter(|p| p.kind == magic_strings::Kind::Argument).count();
+		(format!("magic string {value} appears {} times, {arguments} as an argument: name it", finding.places.len()), finding)
+	});
+	let constants = found.constants.into_iter().map(|((value, name), finding)| {
+		(format!("constant {name} is defined {} times as {value}: keep one, visible to all its users", finding.places.len()), finding)
+	});
+	for (problem, finding) in values.chain(constants) {
+		let (shown, rest) = finding.triggering();
+		let mut details: Vec<String> = shown.into_iter().map(|p| format!("{} ({})", report.place(&p.file, p.line, p.column), p.kind.label())).collect();
+		if !rest.is_empty() {
+			// Uses in files with no argument don't make it this level: listed by file, not one by one.
+			let mut files: BTreeMap<String, usize> = BTreeMap::new();
+			rest.iter().for_each(|p| *files.entry(report.file(&p.file)).or_default() += 1);
+			let listed: Vec<String> = files.iter().map(|(file, n)| format!("{file} ({n})")).collect();
+			details.push(format!("also, not passed as an argument there: {}", listed.join(", ")));
+		}
+		report.finding(Check::MagicStrings, finding.level, format_args!("{problem} (black conventions/values/magic-strings)"), &details)?;
 	}
-	Ok(ok)
+	Ok(())
 }
 
 /// The source checks' settings in one table, if it is there; `place` names it in errors.

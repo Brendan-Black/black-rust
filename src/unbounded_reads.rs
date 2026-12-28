@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
+use crate::reasons::Reasons;
 use crate::sources::{Source, impl_item_attrs, is_test, item_attrs};
 
 /// The setting that gives the check its level, in the same tables as the magic-string settings.
@@ -18,7 +19,6 @@ pub const SETTING: &str = "unbounded-reads";
 
 /// What a comment that excuses a read starts with; its reason follows.
 const MARKER: &str = "// no limit: ";
-const COMMENT: &str = "//";
 
 /// The functions that read all of a file or a reader, as the last two parts of their paths.
 const FUNCTIONS: [[&str; 2]; 3] = [["fs", "read"], ["fs", "read_to_string"], ["io", "read_to_string"]];
@@ -40,7 +40,7 @@ pub struct Unbounded {
 pub fn unbounded_reads(sources: &[Source]) -> Vec<Unbounded> {
 	let mut found = Vec::new();
 	for Source { path, text, syntax } in sources {
-		let mut finder = Finder { lines: text.lines().collect(), statement: None, found: Vec::new() };
+		let mut finder = Finder { reasons: Reasons::new(text, MARKER), found: Vec::new() };
 		finder.visit_file(syntax);
 		found.extend(finder.found.into_iter().map(|(read, span)| {
 			let start = span.start();
@@ -51,30 +51,17 @@ pub fn unbounded_reads(sources: &[Source]) -> Vec<Unbounded> {
 }
 
 struct Finder<'a> {
-	lines: Vec<&'a str>,
-	/// The line the innermost statement being visited starts on.
-	statement: Option<usize>,
+	reasons: Reasons<'a>,
 	found: Vec<(String, proc_macro2::Span)>,
 }
 
 impl Finder<'_> {
 	/// Reports a read, unless a comment excuses it. `name` is where the read is named; `call` is all of the expression.
 	fn read(&mut self, read: String, name: proc_macro2::Span, call: proc_macro2::Span) {
-		let lines = [Some(name.start().line), Some(call.start().line), Some(call.end().line), self.statement];
-		if !lines.into_iter().flatten().any(|line| self.excused(line)) {
+		if !self.reasons.excuse(name, call) {
 			self.found.push((read, name));
 		}
 	}
-
-	/// Whether the 1-based line, or a comment line directly above it, says why there is no limit.
-	fn excused(&self, line: usize) -> bool {
-		let Some((own, above)) = self.lines.get(..line).and_then(<[&str]>::split_last) else { return false };
-		gives_reason(own) || above.iter().rev().take_while(|line| line.trim_start().starts_with(COMMENT)).any(|line| gives_reason(line))
-	}
-}
-
-fn gives_reason(line: &str) -> bool {
-	line.split_once(MARKER).is_some_and(|(_, reason)| reason.contains(char::is_alphanumeric))
 }
 
 /// Whether a reader is cut off: a `.take(limit)` somewhere in the chain of calls that made it.
@@ -103,9 +90,9 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 	}
 
 	fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
-		let outer = self.statement.replace(stmt.span().start().line);
+		let outer = self.reasons.enter(stmt);
 		visit::visit_stmt(self, stmt);
-		self.statement = outer;
+		self.reasons.leave(outer);
 	}
 
 	fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {

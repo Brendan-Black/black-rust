@@ -4,6 +4,6 @@
 default (askama, maud), bound parameters (sqlx's `query!` / `bind`), and `Command::new(program).arg(x)`, not
 `Command::new("sh").arg("-c").arg(format!(...))`.
 
-For a terminal, print outside text through one writer that escapes control characters; `print_stdout` and `print_stderr`
-keep `println!` from going round it. `println!` also panics when its reader has gone (`tool | head`); `writeln!` returns
-the error.
+For a terminal, print outside text through one writer that escapes control characters. `println!` goes round it, and also
+panics when its reader has gone (`tool | head`); `writeln!` returns the error. `cargo black check` rejects `println!` and
+its kin outside test code ([README](../../../README.md#printing)).
