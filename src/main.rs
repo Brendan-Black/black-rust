@@ -6,11 +6,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use toml_edit::{DocumentMut, Item, Key, Table};
 
+use console::Console;
+
+mod console;
 mod discards;
 mod magic_strings;
 mod sources;
@@ -39,33 +43,39 @@ const WARNINGS_FLAG: &str = "--warnings";
 fn main() -> ExitCode {
 	// Cargo runs `cargo black x` as `cargo-black black x`.
 	let args: Vec<String> = std::env::args().skip(1).skip_while(|a| a == "black").collect();
-	let result = match args.first().map(String::as_str) {
-		Some("sync") => sync(),
-		Some("check") => match args.get(1).map(String::as_str) {
-			None => check(false),
-			Some(WARNINGS_FLAG) => check(true),
-			Some(_) => {
-				eprintln!("{USAGE}");
-				return ExitCode::from(2);
-			}
-		},
-		Some("--version" | "-V") => {
-			println!("cargo-black {VERSION}");
-			Ok(true)
-		}
-		_ => {
-			eprintln!("{USAGE}");
-			return ExitCode::from(2);
-		}
-	};
-	match result {
-		Ok(true) => ExitCode::SUCCESS,
-		Ok(false) => ExitCode::FAILURE,
+	let (mut out, mut err) = (io::stdout(), io::stderr());
+	let mut console = Console::new(&mut out, &mut err);
+	match run(&args, &mut console) {
+		Ok(code) => code,
 		Err(message) => {
-			eprintln!("cargo black: {message}");
+			#[expect(clippy::let_underscore_must_use, reason = "standard error is the last place to report to; the exit code still says it failed")]
+			let _ = console.error(format_args!("cargo black: {message}"));
 			ExitCode::FAILURE
 		}
 	}
+}
+
+fn run(args: &[String], console: &mut Console) -> Result<ExitCode, String> {
+	let passed = match args.first().map(String::as_str) {
+		Some("sync") => sync(console)?,
+		Some("check") => match args.get(1).map(String::as_str) {
+			None => check(false, console)?,
+			Some(WARNINGS_FLAG) => check(true, console)?,
+			Some(_) => return usage(console),
+		},
+		Some("--version" | "-V") => {
+			console.out(format_args!("cargo-black {VERSION}"))?;
+			true
+		}
+		_ => return usage(console),
+	};
+	Ok(if passed { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// Says how to run cargo black, to someone who ran it some other way.
+fn usage(console: &mut Console) -> Result<ExitCode, String> {
+	console.error(USAGE)?;
+	Ok(ExitCode::from(2))
 }
 
 /// A file as the standards want it.
@@ -95,38 +105,38 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 /// Writes the file and says so.
-fn write(path: &Path, contents: &str) -> Result<(), String> {
+fn write(path: &Path, contents: &str, console: &mut Console) -> Result<(), String> {
 	fs::write(path, contents).map_err(|e| format!("writing {}: {e}", path.display()))?;
-	println!("wrote {}", path.display());
+	console.out(format_args!("wrote {}", path.display()))?;
 	Ok(())
 }
 
-fn sync() -> Result<bool, String> {
+fn sync(console: &mut Console) -> Result<bool, String> {
 	let workspace = Workspace::find()?;
 	for wanted in workspace.wanted_files()? {
 		if !wanted.is_current()? {
-			write(&wanted.path, &wanted.contents)?;
+			write(&wanted.path, &wanted.contents, console)?;
 		}
 	}
-	sync_vscode(&workspace.root)?;
+	sync_vscode(&workspace.root, console)?;
 	Ok(true)
 }
 
 /// `list_warnings`: list the magic strings that only warn, not just count them.
-fn check(list_warnings: bool) -> Result<bool, String> {
+fn check(list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 	let workspace = Workspace::find()?;
 	let mut ok = true;
 	if let Some(recorded) = workspace.recorded_version()?
 		&& recorded != VERSION
 	{
-		eprintln!("this project is on black-rust {recorded}, and this cargo-black is {VERSION}:");
-		eprintln!("  install {recorded} (cargo install --git https://github.com/Brendan-Black/black-rust --tag v{recorded}),");
-		eprintln!("  or move the project to {VERSION} with cargo black sync");
+		console.error(format_args!("this project is on black-rust {recorded}, and this cargo-black is {VERSION}:"))?;
+		console.error(format_args!("  install {recorded} (cargo install --git https://github.com/Brendan-Black/black-rust --tag v{recorded}),"))?;
+		console.error(format_args!("  or move the project to {VERSION} with cargo black sync"))?;
 		return Ok(false);
 	}
 	for wanted in workspace.wanted_files()? {
 		if !wanted.is_current()? {
-			eprintln!("{} isn't what the standards say: run cargo black sync", wanted.path.display());
+			console.error(format_args!("{} isn't what the standards say: run cargo black sync", wanted.path.display()))?;
 			ok = false;
 		}
 	}
@@ -134,7 +144,7 @@ fn check(list_warnings: bool) -> Result<bool, String> {
 	let manifest = manifest.to_str().ok_or("the workspace path isn't UTF-8")?;
 	ok &= cargo(manifest, &["fmt", "--all", "--check"])?;
 	ok &= cargo(manifest, &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
-	ok &= check_sources(&workspace, list_warnings)?;
+	ok &= check_sources(&workspace, list_warnings, console)?;
 	Ok(ok)
 }
 
@@ -143,7 +153,7 @@ const ERROR_LABEL: &str = "error";
 
 /// Runs the checks that read the source on each package's non-test code: magic strings, which are errors or warnings by the
 /// package's settings, and discarded results, which are errors. Says whether there were no errors.
-fn check_sources(workspace: &Workspace, list_warnings: bool) -> Result<bool, String> {
+fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 	let mut unlisted = 0;
 	use magic_strings::{Level, MODULES_TABLE, Policy};
 	let root = workspace.root_manifest()?;
@@ -182,7 +192,7 @@ fn check_sources(workspace: &Workspace, list_warnings: bool) -> Result<bool, Str
 				continue;
 			}
 			let label = if finding.level == Level::Deny { ERROR_LABEL } else { WARNING_LABEL };
-			eprintln!("{label}: {problem} (black conventions/values/magic-strings)");
+			console.error(format_args!("{label}: {problem} (black conventions/values/magic-strings)"))?;
 			let (shown, rest) = finding.triggering();
 			for place in shown {
 				let kind = match place.kind {
@@ -190,14 +200,14 @@ fn check_sources(workspace: &Workspace, list_warnings: bool) -> Result<bool, Str
 					magic_strings::Kind::Definition => "definition",
 					magic_strings::Kind::Elsewhere => "elsewhere",
 				};
-				eprintln!("  {}:{}:{} ({kind})", relative(&place.file), place.line, place.column);
+				console.error(format_args!("  {}:{}:{} ({kind})", relative(&place.file), place.line, place.column))?;
 			}
 			if !rest.is_empty() {
 				// Uses in files with no argument don't make it this level: listed by file, not one by one.
 				let mut files: BTreeMap<String, usize> = BTreeMap::new();
 				rest.iter().for_each(|p| *files.entry(relative(&p.file)).or_default() += 1);
 				let listed: Vec<String> = files.iter().map(|(file, n)| format!("{file} ({n})")).collect();
-				eprintln!("  also, not passed as an argument there: {}", listed.join(", "));
+				console.error(format_args!("  also, not passed as an argument there: {}", listed.join(", ")))?;
 			}
 			ok &= finding.level != Level::Deny;
 		}
@@ -206,19 +216,19 @@ fn check_sources(workspace: &Workspace, list_warnings: bool) -> Result<bool, Str
 				discards::Kind::Drop => "`drop(..)` of a call: write `let _ = <call>;`",
 				discards::Kind::EmptyMatch => "a `match` that does nothing with a result: write `let _ = <result>;`",
 			};
-			eprintln!("{ERROR_LABEL}: {what} instead (black correctness/errors/dont-swallow)");
-			eprintln!("  {}:{}:{}", relative(&discard.file), discard.line, discard.column);
+			console.error(format_args!("{ERROR_LABEL}: {what} instead (black correctness/errors/dont-swallow)"))?;
+			console.error(format_args!("  {}:{}:{}", relative(&discard.file), discard.line, discard.column))?;
 			discarded = true;
 		}
 	}
 	if discarded {
-		eprintln!(
+		console.error(format_args!(
 			"note: where what is discarded is a Result, or anything else that must be used, Clippy then asks why: #[expect(clippy::let_underscore_must_use, reason = \"...\")]"
-		);
+		))?;
 		ok = false;
 	}
 	if unlisted > 0 {
-		eprintln!("{WARNING_LABEL}: {unlisted} more magic string(s) that only warn; `cargo black check {WARNINGS_FLAG}` lists them");
+		console.error(format_args!("{WARNING_LABEL}: {unlisted} more magic string(s) that only warn; `cargo black check {WARNINGS_FLAG}` lists them"))?;
 	}
 	Ok(ok)
 }
@@ -269,23 +279,23 @@ fn cargo(manifest: &str, args: &[&str]) -> Result<bool, String> {
 }
 
 /// .vscode/settings.json is the project's, not ours: create it if there is none, otherwise only say what to change.
-fn sync_vscode(root: &Path) -> Result<(), String> {
+fn sync_vscode(root: &Path, console: &mut Console) -> Result<(), String> {
 	let dir = root.join(".vscode");
 	let path = dir.join("settings.json");
 	let wanted: serde_json::Value = serde_json::from_str(VSCODE_SETTINGS).map_err(|e| format!("the bundled VS Code settings: {e}"))?;
 	let Some(existing) = read_if_there(&path)? else {
 		fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-		return write(&path, VSCODE_SETTINGS);
+		return write(&path, VSCODE_SETTINGS, console);
 	};
 	let Ok(existing) = serde_json::from_str::<serde_json::Value>(&existing) else {
 		// VS Code allows comments and trailing commas, which serde_json doesn't. Say everything instead.
-		println!("couldn't read {} as plain JSON; make sure it has these settings:\n{VSCODE_SETTINGS}", path.display());
+		console.out(format_args!("couldn't read {} as plain JSON; make sure it has these settings:\n{VSCODE_SETTINGS}", path.display()))?;
 		return Ok(());
 	};
 	let mut missing = String::new();
 	differences(&wanted, &existing, "", &mut missing);
 	if !missing.is_empty() {
-		println!("{} needs:{missing}", path.display());
+		console.out(format_args!("{} needs:{missing}", path.display()))?;
 	}
 	Ok(())
 }
