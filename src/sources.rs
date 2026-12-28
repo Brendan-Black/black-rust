@@ -145,6 +145,12 @@ pub fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
 	}
 }
 
+/// Whether a path is these two names, or ends in them: `fs::read` and `std::fs::read`.
+pub fn path_ends_in(path: &syn::Path, [owner, name]: &[&str; 2]) -> bool {
+	let mut names = path.segments.iter().rev().map(|s| &s.ident);
+	names.next().is_some_and(|last| last == name) && names.next().is_some_and(|before| before == owner)
+}
+
 const TEST: &str = "test";
 
 /// `#[test]`, or a `#[cfg(...)]` that mentions `test`: `cfg(test)`, `cfg(all(test, unix))` and so on.

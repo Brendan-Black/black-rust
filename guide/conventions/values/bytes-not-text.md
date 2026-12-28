@@ -12,3 +12,6 @@ work with them, and convert only to show them. Text your own code wrote as UTF-8
 - **Take `impl AsRef<Path>`** for a path, not `&str` ([least interface](../design/least-interface.md)).
 
 Test with a name that isn't UTF-8 (`b"caf\xe9"`), and with two that differ only in the bad byte.
+
+`cargo black check` lists lossy text that is turned back into bytes or into a path
+([README](../../../README.md#lossy-bytes)). Where that is right, as for a terminal, say why: `// lossy: <reason>`.

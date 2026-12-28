@@ -38,7 +38,7 @@ cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.4.0   #
 | Command | What it does |
 |---|---|
 | `cargo black sync` | Writes `rustfmt.toml`, `clippy.toml` and `.editorconfig`, and puts the lints in `Cargo.toml` (`[workspace.lints]` in a workspace, with `lints.workspace = true` in each package). Creates `.vscode/settings.json` if there is none, or lists what to change in an existing one. |
-| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, a [result discarded](#discarded-results) without `let _ =`, a [print](#printing), or (by its setting) an [unbounded read](#unbounded-reads). For CI and before a commit. |
+| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, a [result discarded](#discarded-results) without `let _ =`, a [print](#printing), or (by their settings) an [unbounded read](#unbounded-reads) or [lossy text turned back into bytes](#lossy-bytes). For CI and before a commit. |
 
 The standards are compiled into `cargo black`, and `sync` records its version in `Cargo.toml`
 (`[package.metadata.black]` or `[workspace.metadata.black]`). `check` refuses to run with a different version, so a
@@ -217,3 +217,31 @@ settings (the package's, the workspace's and a module's), and `sync` keeps it. W
 [package.metadata.black]
 unbounded-reads = "deny"
 ```
+
+## Lossy bytes
+
+`String::from_utf8_lossy(..)` and `.to_string_lossy()` turn every byte that isn't UTF-8 into the same `�`. That is for
+showing it to people; whatever is written, opened or compared needs the original bytes ([bytes aren't
+text](guide/conventions/values/bytes-not-text.md)). `check` reports such text turned back into bytes in a package's
+non-test code:
+
+- by `.as_bytes()`, `.into_bytes()` or `.bytes()`
+- into a path or an `OsStr`, by `Path::new(..)`, `PathBuf::from(..)`, `OsStr::new(..)`, `OsStr::from_bytes(..)`,
+  `OsString::from(..)` or `OsString::from_vec(..)`
+
+The text may have been copied or trimmed since (`.into_owned()`, `.to_string()`, `.trim()`), in the same chain of calls
+or through a `let` of the same function. A place passes when a comment says why: `// lossy: <reason>`, on a line of the
+expression, or in the comment lines directly above it or its statement. At the `let` that keeps the text, it covers
+every use of that name.
+
+```rust
+// lossy: a line for the terminal, which wants text
+let line = String::from_utf8_lossy(&name);
+out.write_all(line.as_bytes())?;
+```
+
+The check reads the syntax, not the types, and only these simple cases: lossy text that is formatted into another
+string, kept in a field, passed to a function or used in a macro's arguments isn't followed.
+
+`lossy-bytes` sets the level: `"warn"` (default), `"deny"` or `"allow"`, in the same tables as `unbounded-reads`, and
+the warnings are counted and listed the same way.

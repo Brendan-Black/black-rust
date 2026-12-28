@@ -17,6 +17,7 @@ use report::{Check, Report};
 
 mod console;
 mod discards;
+mod lossy_bytes;
 mod magic_strings;
 mod prints;
 mod reasons;
@@ -40,7 +41,8 @@ const USAGE: &str = "usage: cargo black <sync|check>
          and .vscode/settings.json if there is none
   check  fail if any of those differ from the standards, if cargo fmt would change anything, if cargo clippy warns,
          or if a package's non-test code has a string or byte string value in two literals, the same constant defined
-         twice (magic-strings), a result discarded without `let _ =`, a print, or a read with no limit (unbounded-reads)
+         twice (magic-strings), a result discarded without `let _ =`, a print,
+         a read with no limit (unbounded-reads), or lossy text turned back into bytes (lossy-bytes)
          --warnings  also list the findings that only warn, not just how many there are";
 /// The `check` flag that lists the findings that only warn.
 const WARNINGS_FLAG: &str = "--warnings";
@@ -154,14 +156,20 @@ fn check(list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 	Ok(ok)
 }
 
-/// The level of the unbounded-read check where no table sets it.
-const UNBOUNDED_READS_DEFAULT: magic_strings::Level = magic_strings::Level::Warn;
+/// The level of the unbounded-read and the lossy-bytes checks where no table sets it.
+const DEFAULT_LEVEL: magic_strings::Level = magic_strings::Level::Warn;
 /// Every setting of the source checks that a project may set, which sync carries over.
-const CHECK_SETTINGS: [&str; 5] =
-	[magic_strings::SETTING, magic_strings::ELSEWHERE_SETTING, magic_strings::WHITESPACE_SETTING, magic_strings::PROXIMITY_SETTING, unbounded_reads::SETTING];
+const CHECK_SETTINGS: [&str; 6] = [
+	magic_strings::SETTING,
+	magic_strings::ELSEWHERE_SETTING,
+	magic_strings::WHITESPACE_SETTING,
+	magic_strings::PROXIMITY_SETTING,
+	unbounded_reads::SETTING,
+	lossy_bytes::SETTING,
+];
 
-/// Runs the checks that read the source on each package's non-test code: magic strings and unbounded reads, which are errors
-/// or warnings by the package's settings, and discarded results and prints, which are errors. Says whether there were no
+/// Runs the checks that read the source on each package's non-test code: magic strings, unbounded reads and lossy bytes, which
+/// are errors or warnings by the package's settings, and discarded results and prints, which are errors. Says whether there were no
 /// errors.
 fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 	let root = workspace.root_manifest()?;
@@ -174,10 +182,16 @@ fn check_sources(workspace: &Workspace, list_warnings: bool, console: &mut Conso
 		let sources = sources::sources(dir)?;
 		report_magic_strings(magic_strings::findings(dir, &sources, &policy), &mut report)?;
 		for read in unbounded_reads::unbounded_reads(&sources) {
-			let level = policy.settings_for(&magic_strings::module_of(dir, &read.file)).unbounded_reads.unwrap_or(UNBOUNDED_READS_DEFAULT);
+			let level = policy.settings_for(&magic_strings::module_of(dir, &read.file)).unbounded_reads.unwrap_or(DEFAULT_LEVEL);
 			let place = report.place(&read.file, read.line, read.column);
 			let problem = format!("unbounded `{}`: read through `.take(limit)`, or say why with `// no limit: <reason>`", read.read);
 			report.finding(Check::UnboundedReads, level, problem, &[place])?;
+		}
+		for lossy in lossy_bytes::lossy_bytes(&sources) {
+			let level = policy.settings_for(&magic_strings::module_of(dir, &lossy.file)).lossy_bytes.unwrap_or(DEFAULT_LEVEL);
+			let place = report.place(&lossy.file, lossy.line, lossy.column);
+			let problem = format!("lossy text turned into bytes by `{}`: use the original bytes, or say why with `// lossy: <reason>`", lossy.turned_by);
+			report.finding(Check::LossyBytes, level, format_args!("{problem} (black conventions/values/bytes-not-text)"), &[place])?;
 		}
 		for discard in discards::discards(&sources) {
 			let what = match discard.kind {
@@ -263,6 +277,7 @@ fn settings_in(table: Option<&toml_edit::Item>, place: &str) -> Result<magic_str
 		whitespace: table.get(WHITESPACE_SETTING).map(|v| v.as_bool().ok_or_else(|| format!("{place}: {WHITESPACE_SETTING} isn't true or false"))).transpose()?,
 		proximity: text(PROXIMITY_SETTING)?.map(|v| Proximity::parse(&v)).transpose().map_err(with_place)?,
 		unbounded_reads: text(unbounded_reads::SETTING)?.map(|v| Level::parse(unbounded_reads::SETTING, &v)).transpose().map_err(with_place)?,
+		lossy_bytes: text(lossy_bytes::SETTING)?.map(|v| Level::parse(lossy_bytes::SETTING, &v)).transpose().map_err(with_place)?,
 	})
 }
 
@@ -653,23 +668,30 @@ mod tests {
 		assert!(synced.ends_with(&format!("\n\n{LINTS}")), "{synced}");
 	}
 
+	/// The settings that are the level of a check other than the magic strings'.
+	const OTHER_LEVELS: [&str; 2] = [unbounded_reads::SETTING, lossy_bytes::SETTING];
+
 	#[test]
-	fn the_unbounded_reads_setting_survives_sync() {
-		let setting = format!("{} = \"deny\"", unbounded_reads::SETTING);
-		let module = format!("[{PACKAGE_BLACK}.modules.\"cli\"]\n{} = \"allow\"", unbounded_reads::SETTING);
-		let package = synced(&format!("{PACKAGE}\n[{PACKAGE_BLACK}]\nversion = \"0.0.1\"\n{setting}\n\n{module}\n"));
-		assert!(package.contains(&format!("version = \"{VERSION}\"\n{setting}\n\n{module}\n")), "{package}");
-		let workspace = synced(&format!("[workspace]\n\n[{WORKSPACE_BLACK}]\n{setting}\n"));
-		assert!(workspace.contains(&format!("version = \"{VERSION}\"\n{setting}\n")), "{workspace}");
+	fn the_levels_of_the_other_checks_survive_sync() {
+		for name in OTHER_LEVELS {
+			let setting = format!("{name} = \"deny\"");
+			let module = format!("[{PACKAGE_BLACK}.modules.\"cli\"]\n{name} = \"allow\"");
+			let package = synced(&format!("{PACKAGE}\n[{PACKAGE_BLACK}]\nversion = \"0.0.1\"\n{setting}\n\n{module}\n"));
+			assert!(package.contains(&format!("version = \"{VERSION}\"\n{setting}\n\n{module}\n")), "{package}");
+			let workspace = synced(&format!("[workspace]\n\n[{WORKSPACE_BLACK}]\n{setting}\n"));
+			assert!(workspace.contains(&format!("version = \"{VERSION}\"\n{setting}\n")), "{workspace}");
+		}
 	}
 
 	#[test]
-	fn a_table_sets_the_unbounded_reads_level() {
-		let doc = parse(&format!("[t]\n{} = \"deny\"\n", unbounded_reads::SETTING), Path::new(MANIFEST)).unwrap();
-		assert_eq!(settings_in(doc.get("t"), "t").unwrap().unbounded_reads, Some(magic_strings::Level::Deny));
-		let doc = parse(&format!("[t]\n{} = \"no\"\n", unbounded_reads::SETTING), Path::new(MANIFEST)).unwrap();
-		let failed = settings_in(doc.get("t"), "t").unwrap_err();
-		assert!(failed.starts_with("t: unbounded-reads is \"no\""), "{failed}");
+	fn a_table_sets_the_levels_of_the_other_checks() {
+		let read = |name: &str, level: &str| settings_in(parse(&format!("[t]\n{name} = \"{level}\"\n"), Path::new(MANIFEST)).unwrap().get("t"), "t");
+		assert_eq!(read(unbounded_reads::SETTING, "deny").unwrap().unbounded_reads, Some(magic_strings::Level::Deny));
+		assert_eq!(read(lossy_bytes::SETTING, "allow").unwrap().lossy_bytes, Some(magic_strings::Level::Allow));
+		for name in OTHER_LEVELS {
+			let failed = read(name, "no").unwrap_err();
+			assert!(failed.starts_with(&format!("t: {name} is \"no\"")), "{failed}");
+		}
 	}
 
 	/// A member's manifest after sync, checked to be what a second sync leaves it as.

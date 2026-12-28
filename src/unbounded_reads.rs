@@ -12,7 +12,7 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
 use crate::reasons::Reasons;
-use crate::sources::{Source, impl_item_attrs, is_test, item_attrs};
+use crate::sources::{Source, impl_item_attrs, is_test, item_attrs, path_ends_in};
 
 /// The setting that gives the check its level, in the same tables as the magic-string settings.
 pub const SETTING: &str = "unbounded-reads";
@@ -96,15 +96,12 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 	}
 
 	fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-		if let syn::Expr::Path(function) = &*call.func {
-			let mut names = function.path.segments.iter().rev().map(|s| &s.ident);
-			if let (Some(name), Some(owner)) = (names.next(), names.next())
-				&& let Some([module, read]) = FUNCTIONS.iter().find(|[module, read]| owner == module && name == read)
-				// `io::read_to_string(file.take(limit))`; a path has no chain to limit it.
-				&& !call.args.first().is_some_and(is_limited)
-			{
-				self.read(format!("{module}::{read}"), function.span(), call.span());
-			}
+		if let syn::Expr::Path(function) = &*call.func
+			&& let Some([module, read]) = FUNCTIONS.iter().find(|names| path_ends_in(&function.path, names))
+			// `io::read_to_string(file.take(limit))`; a path has no chain to limit it.
+			&& !call.args.first().is_some_and(is_limited)
+		{
+			self.read(format!("{module}::{read}"), function.span(), call.span());
 		}
 		visit::visit_expr_call(self, call);
 	}

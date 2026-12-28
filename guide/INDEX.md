@@ -48,6 +48,7 @@ through rust-analyzer with `check.command = "clippy"`.
 | Memory safety doesn't rest on people | `unsafe_code`, with `#[expect]` and a reason where it must be used |
 | One writer for the terminal | `cargo black check`: `println!` and its kin in non-test code, without a `// may print: ` reason, are errors; the editor doesn't show them ([README](../README.md#printing)) |
 | Everything from outside has a limit | `cargo black check`: a whole file or stream read without `.take(..)` or a `// no limit: ` reason is a warning; `unbounded-reads` changes the level ([README](../README.md#unbounded-reads)) |
+| Bytes aren't text | `cargo black check`: lossy text turned back into bytes or a path, without a `// lossy: ` reason, is a warning; `lossy-bytes` changes the level ([README](../README.md#lossy-bytes)) |
 | No null across boundaries | The language: there is no null |
 | Exhaustive handling of outcomes | The compiler: `match` on an enum |
 | Name magic strings | `cargo black check`: a string or byte string value written twice in a package's non-test code is an error, and so is a constant defined twice with one name and value; `magic-strings`, `magic-strings-elsewhere`, `magic-strings-whitespace` and `magic-strings-proximity` change that ([README](../README.md#magic-strings)) |

@@ -74,3 +74,10 @@ fn printing_is_an_error_outside_test_code() {
 	let (passed, said) = package.check("", &["check"]);
 	assert!(passed && !said.contains("may print"), "{said}");
 }
+
+#[test]
+fn lossy_bytes_at_each_level() {
+	let lossy = "/// Writes it.\npub fn f(b: &[u8]) -> Vec<u8> {\n\tlet text = String::from_utf8_lossy(b);\n\ttext.as_bytes().to_vec()\n}\n";
+	let package = Package::new("lossy", &[("src/lib.rs", lossy)]);
+	has_levels(&package, "lossy-bytes", "lossy text turned into bytes by `.as_bytes()`", "src/lib.rs:4:7", "1 lossy text(s) turned into bytes that only warn");
+}

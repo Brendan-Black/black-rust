@@ -174,6 +174,8 @@ pub struct Settings {
 	pub proximity: Option<Proximity>,
 	/// The level of the unbounded-read check, which shares these tables.
 	pub unbounded_reads: Option<Level>,
+	/// The level of the lossy-bytes check, likewise.
+	pub lossy_bytes: Option<Level>,
 }
 
 impl Settings {
@@ -185,6 +187,7 @@ impl Settings {
 			whitespace: self.whitespace.or(outer.whitespace),
 			proximity: self.proximity.or(outer.proximity),
 			unbounded_reads: self.unbounded_reads.or(outer.unbounded_reads),
+			lossy_bytes: self.lossy_bytes.or(outer.lossy_bytes),
 		}
 	}
 }

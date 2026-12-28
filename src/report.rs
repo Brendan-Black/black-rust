@@ -17,6 +17,7 @@ const ERROR_LABEL: &str = "error";
 pub enum Check {
 	MagicStrings,
 	UnboundedReads,
+	LossyBytes,
 }
 
 impl Check {
@@ -25,6 +26,7 @@ impl Check {
 		match self {
 			Self::MagicStrings => "more magic string(s)",
 			Self::UnboundedReads => "unbounded read(s)",
+			Self::LossyBytes => "lossy text(s) turned into bytes",
 		}
 	}
 }
