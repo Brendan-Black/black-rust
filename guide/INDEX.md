@@ -30,6 +30,7 @@ A rule with no file here applies as written, and a file whose rule is Rust's own
 | [correctness/values/compare-identity](correctness/values/compare-identity.md) | device and inode; `canonicalize`; `to_lowercase` |
 | [correctness/values/monotonic-time](correctness/values/monotonic-time.md) | `Instant`, not `SystemTime` |
 | [conventions/testing/self-contained](conventions/testing/self-contained.md) | no `thread::sleep`, tests run in parallel, `set_var` |
+| [conventions/testing/substantive](conventions/testing/substantive.md) | `cargo test` hides a skip: fail unless an environment variable allows it, and show it |
 | [conventions/testing/pseudos](conventions/testing/pseudos.md) | a pseudo behind a trait |
 | [conventions/testing/promises](conventions/testing/promises.md) | a `#[cfg(test)]` child module sees private items; assert through the API anyway |
 

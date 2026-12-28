@@ -11,8 +11,8 @@ pub mod headers {
 ```
 
 Define each once, where all its users can see it. A private `const HOME: &str = "HOME"` in every file that reads the
-variable is the repeated literal again, with a name on each copy. Where the users are
-several crates, the owner is a crate they all depend on; without one, a copy in each can be the lesser evil.
+variable is the repeated literal again, with a name on each copy. Where the users are several crates, the owner is a
+crate they all depend on; without one, a copy in each can be the lesser evil.
 
 ## The check, in Rust
 

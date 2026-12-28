@@ -48,20 +48,19 @@ project keeps a fixed set of rules until it syncs with a newer one.
 table, so a project's own lint settings there are replaced. To relax a lint in one place, use `#[expect(lint, reason
 = "...")]` on the item (any lint but the `forbid` ones). To change a rule everywhere, change it here and release.
 
-`sync` puts the version right after the last `[package.*]` table (`[workspace.*]` in a workspace, with the
-workspace's lints after it), and the lints at the end of `Cargo.toml`, wherever they were before. In a workspace's
-packages it moves the `[package.metadata.black...]` tables, with their comments, to the same place. Each table stays with
-the others under its key, as TOML linters such as Tombi want, and the output is the same however often `sync`
-runs; that's what `check` compares against.
+`sync` puts the version right after the last `[package.*]` table (`[workspace.*]` in a workspace, with the workspace's
+lints after it), and the lints at the end of `Cargo.toml`, wherever they were before. In a workspace's packages it moves
+the `[package.metadata.black...]` tables, with their comments, to the same place. Each table stays with the others under
+its key, as TOML linters such as Tombi want, and the output is the same however often `sync` runs; that's what `check`
+compares against.
 
 ## Magic strings
 
 `check` reports every string value that appears in two literals of a package's non-test code, and every place it
-appears, by the definition in the guide's
-[repeated-literal check](https://github.com/Brendan-Black/black/blob/master/reference/magic-strings-check.md).
-Name it, with a `const` or an enum, and the literal appears once. A constant defined twice, with the same name and the
-same value, is reported too. Each package is checked on its own,
-but for [constants repeated across packages](#across-packages).
+appears, by the definition in the guide's [repeated-literal
+check](https://github.com/Brendan-Black/black/blob/master/reference/magic-strings-check.md). Name it, with a `const` or
+an enum, and the literal appears once. A constant defined twice, with the same name and the same value, is reported too.
+Each package is checked on its own, but for [constants repeated across packages](#across-packages).
 
 Only identical values match: `"orderId"` matches `"orderId"` and nothing else, not `"orderid"` or
 `"orderIdList"`. Escapes are resolved first, so `"\x41"` matches `"A"`, and `r"a"` matches `"a"`.
@@ -149,15 +148,15 @@ that only warn are counted on one line, so the build output stays short; `cargo 
 
 ### Across packages
 
-A constant that several packages of a workspace define, with one name and value, may be one concept defined twice, or two
-that happen to agree. Sharing it takes a crate that all its users depend on, which isn't always worth it. So this is a
-warning by default, and `magic-strings-across-packages` sets its level, for a workspace, a package or a module. The
+A constant that several packages of a workspace define, with one name and value, may be one concept defined twice, or
+two that happen to agree. Sharing it takes a crate that all its users depend on, which isn't always worth it. So this is
+a warning by default, and `magic-strings-across-packages` sets its level, for a workspace, a package or a module. The
 constants that count are the same as within a package.
 
-Each finding says whether one of the definitions could already be used: whether it is public, by `pub mod` or `pub use`, in
-a library that another of the packages has as a normal dependency. Then it names it (`my_core::refs::HEAD`) and the
-packages that can use it. It follows `pub use` within the library, but not from one
-library to another, nor `#[path]`, so "none is public" can be wrong about a constant that is only public that way.
+Each finding says whether one of the definitions could already be used: whether it is public, by `pub mod` or `pub use`,
+in a library that another of the packages has as a normal dependency. Then it names it (`my_core::refs::HEAD`) and the
+packages that can use it. It follows `pub use` within the library, but not from one library to another, nor `#[path]`,
+so "none is public" can be wrong about a constant that is only public that way.
 
 A definition in a package or module set to `"allow"` isn't counted, nor is one where `magic-strings` is `"allow"`; the
 rest take the most severe of their levels. Warnings have a count of their own, and `--warnings` lists them.
