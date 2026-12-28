@@ -20,11 +20,17 @@ toml_edit = "0.25.19"
 [lints.rust]
 # black errors/dont-swallow (correctness): an ignored Result is a swallowed error. forbid, so no #[allow] lifts it.
 unused_must_use = "forbid"
+# Memory safety rests on people wherever there is unsafe: allow it in one place, with #[expect(unsafe_code, reason = "...")].
+unsafe_code = "warn"
 
 [lints.clippy]
 # black errors/dont-swallow: `let _ = result;` discards an error on purpose; handle it, or say why with #[expect].
 let_underscore_must_use = "warn"
 # black errors/messages-for-debuggers: expect("why this can't fail") says what broke; unwrap() doesn't. Tests may unwrap.
 unwrap_used = "warn"
+# println! panics when the reader has gone (`tool | head`), and output from many places can't be escaped in one: write
+# through one console type. Tests may print.
+print_stdout = "warn"
+print_stderr = "warn"
 # Every #[expect] or #[allow] says why, with reason = "...": the README asks for it, and this lint holds it.
 allow_attributes_without_reason = "warn"
