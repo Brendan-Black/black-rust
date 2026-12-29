@@ -12,10 +12,12 @@ use std::process::{Command, ExitCode};
 
 use toml_edit::{DocumentMut, Item, Key, Table};
 
+use comments::Tails;
 use console::Console;
 use magic_strings::across_packages::{self, Package};
 use report::{Check, Report};
 
+mod comments;
 mod console;
 mod discards;
 mod lossy_bytes;
@@ -27,6 +29,8 @@ mod sources;
 mod unbounded_reads;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The setting in which sync records it.
+const VERSION_KEY: &str = "version";
 const LINTS: &str = include_str!("../standards/lints.toml");
 const VSCODE_SETTINGS: &str = include_str!("../standards/vscode-settings.json");
 
@@ -437,7 +441,7 @@ impl Workspace {
 	/// The black-rust version the project last synced with, from `[package.metadata.black]` or `[workspace.metadata.black]`.
 	fn recorded_version(&self) -> Result<Option<String>, String> {
 		let doc = self.root_manifest()?;
-		black_setting(&doc, owner(&doc), "version")
+		black_setting(&doc, owner(&doc), VERSION_KEY)
 	}
 
 	/// Every file the standards decide, with the contents they want: the owned files, and each manifest's lints.
@@ -458,46 +462,66 @@ impl Workspace {
 
 /// The root manifest, at `path`, as the standards want it: the version, the project's settings for the checks, and the
 /// lints, or in a workspace the workspace's lints, which a root package inherits.
-fn synced_root(doc: DocumentMut, path: &Path) -> Result<String, String> {
+fn synced_root(mut doc: DocumentMut, path: &Path) -> Result<String, String> {
 	let owner = owner(&doc);
-	// The project's own settings for the checks live in the table sync rewrites, so they are carried over, as written.
-	let mut level = String::new();
-	for key in CHECK_SETTINGS {
-		if let Some(value) = black_item(&doc, owner, key).and_then(toml_edit::Item::as_value) {
-			level.push_str(&format!("{key} = {}\n", value.to_string().trim()));
-		}
-	}
-	// So are its modules' tables, which live under it in a package (a workspace's members keep theirs untouched).
-	if owner == PACKAGE_BLACK
-		&& let Some(modules) = item_at(&doc, PACKAGE_BLACK).and_then(|b| b.get(magic_strings::MODULES_TABLE)).and_then(toml_edit::Item::as_table_like)
-	{
-		for (module, table) in modules.iter() {
-			level.push_str(&format!("\n[{PACKAGE_BLACK}.{}.\"{module}\"]\n", magic_strings::MODULES_TABLE));
-			for (key, value) in table.as_table_like().into_iter().flat_map(|t| t.iter()) {
-				if let Some(value) = value.as_value() {
-					level.push_str(&format!("{key} = {}\n", value.to_string().trim()));
-				}
-			}
-		}
-	}
+	let mut tails = Tails::take(&mut doc);
+	let black = black_block(&doc, owner, &mut tails)?;
 	if owner == PACKAGE_BLACK {
-		let block = format!("[{PACKAGE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{LINTS}");
-		return replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], parse_block(&block)?);
+		return replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], parse_block(&format!("{black}\n{LINTS}"))?, tails);
 	}
 	// The lints are declared once, for the workspace; every package, the root's included, inherits them.
-	let block = format!("[{WORKSPACE_BLACK}]\nversion = \"{VERSION}\"\n{level}\n{}", LINTS.replace("[lints.", "[workspace.lints."));
-	let contents = replace_sections(doc, &[WORKSPACE_BLACK, "workspace.lints"], parse_block(&block)?)?;
+	let block = format!("{black}\n{}", LINTS.replace("[lints.", "[workspace.lints."));
+	let contents = replace_sections(doc, &[WORKSPACE_BLACK, WORKSPACE_LINTS], parse_block(&block)?, tails)?;
 	let doc = parse(&contents, path)?;
 	if doc.contains_key("package") { synced_member(doc) } else { Ok(contents) }
 }
 
+/// The table sync records its version in, `owner`, with the project's own settings for the checks, which live there too and are
+/// carried over as written, with their comments. Comments that no setting follows any more go to `tails`.
+fn black_block(doc: &DocumentMut, owner: &str, tails: &mut Tails) -> Result<String, String> {
+	let (parent, name) = owner.rsplit_once('.').ok_or("the settings' table has no parent")?;
+	let black = item_at(doc, owner).and_then(Item::as_table_like);
+	let is_kept = |key: &str| key == VERSION_KEY || CHECK_SETTINGS.contains(&key);
+	let (settings, mut left) = black.map(|b| comments::settings(b, &is_kept)).unwrap_or_default();
+	let find = |key: &str| settings.iter().find(|s| s.key == key);
+
+	let (above, after) = comments::of_header(item_at(doc, parent).and_then(Item::as_table_like), name);
+	let (above_version, after_version) = find(VERSION_KEY).map_or(("", ""), |s| (&s.above, &s.after));
+	let mut block = format!("{above}[{owner}]{after}\n{above_version}{VERSION_KEY} = \"{VERSION}\"{after_version}\n");
+	for setting in CHECK_SETTINGS.into_iter().filter_map(find) {
+		block.push_str(&format!("{}{} = {}\n", setting.above, setting.key, setting.value));
+	}
+	// So are its modules' tables, which live under it in a package (a workspace's members keep theirs untouched).
+	if owner == PACKAGE_BLACK
+		&& let Some(modules) = black.and_then(|b| b.get(magic_strings::MODULES_TABLE)).and_then(Item::as_table_like)
+	{
+		// A table of the modules' tables alone, if there is one, isn't written again: its comments go above the first of them.
+		let (mut over_all, after) = comments::of_header(black, magic_strings::MODULES_TABLE);
+		comments::push_lines(&mut over_all, after.trim_start());
+		for (module, table) in modules.iter() {
+			let (above, after) = comments::of_header(Some(modules), module);
+			let above = std::mem::take(&mut over_all) + &above;
+			let apart = if above.starts_with(['\n', '\r']) { "" } else { "\n" };
+			block.push_str(&format!("{apart}{above}[{PACKAGE_BLACK}.{}.\"{module}\"]{after}\n", magic_strings::MODULES_TABLE));
+			let (settings, _) = table.as_table_like().map(|t| comments::settings(t, &|_| true)).unwrap_or_default();
+			for setting in settings {
+				block.push_str(&format!("{}{} = {}\n", setting.above, setting.key, setting.value));
+			}
+		}
+		left.push_str(&over_all);
+	}
+	tails.add(owner, left);
+	Ok(block)
+}
+
 /// A workspace member's manifest as the standards want it: inheriting the workspace's lints, and with its settings for the
 /// checks, which are the project's and stay as they are written, after its other `[package.*]` tables.
-fn synced_member(doc: DocumentMut) -> Result<String, String> {
+fn synced_member(mut doc: DocumentMut) -> Result<String, String> {
+	let tails = Tails::take(&mut doc);
 	let mut block = parse_block(INHERIT_LINTS)?;
 	let settings = match item_at(&doc, PACKAGE_BLACK) {
 		Some(Item::Table(black)) if can_move(black) => black.clone(),
-		_ => return replace_sections(doc, &[LINTS_TABLE], block),
+		_ => return replace_sections(doc, &[LINTS_TABLE], block, tails),
 	};
 	let mut parent = block.as_table_mut();
 	let (path, last) = PACKAGE_BLACK.rsplit_once('.').ok_or("the settings' table has no parent")?;
@@ -505,7 +529,7 @@ fn synced_member(doc: DocumentMut) -> Result<String, String> {
 		parent = table_in(parent, &Key::new(key)).ok_or("the settings' table has a parent that isn't a table")?;
 	}
 	parent.insert(last, Item::Table(settings));
-	replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], block)
+	replace_sections(doc, &[PACKAGE_BLACK, LINTS_TABLE], block, tails)
 }
 
 /// Whether a table can be put elsewhere in the manifest: not one written as dotted keys of another (`metadata.black.x = 1`),
@@ -522,6 +546,7 @@ pub(crate) const MANIFEST: &str = "Cargo.toml";
 const WORKSPACE_BLACK: &str = "workspace.metadata.black";
 const PACKAGE_BLACK: &str = "package.metadata.black";
 const LINTS_TABLE: &str = "lints";
+const WORKSPACE_LINTS: &str = "workspace.lints";
 /// A package's lints, in a workspace: the workspace's.
 const INHERIT_LINTS: &str = "[lints]\nworkspace = true\n";
 
@@ -569,7 +594,7 @@ fn table_in<'a>(parent: &'a mut Table, key: &Key) -> Option<&'a mut Table> {
 /// other `[package.*]` tables), or at the end if there is none (`[lints.*]`). Tables under one key stay together, as
 /// TOML linters such as Tombi want. Where a table goes depends only on the rest of the manifest, so the result is the
 /// same however often it is applied, and check can compare against it.
-fn replace_sections(mut doc: DocumentMut, sections: &[&str], mut block: DocumentMut) -> Result<String, String> {
+fn replace_sections(mut doc: DocumentMut, sections: &[&str], mut block: DocumentMut, tails: Tails) -> Result<String, String> {
 	for section in sections {
 		remove(doc.as_table_mut(), &section.split('.').collect::<Vec<_>>());
 	}
@@ -607,7 +632,7 @@ fn replace_sections(mut doc: DocumentMut, sections: &[&str], mut block: Document
 		table.set_position(Some(after + 1));
 		// A blank line before each table, as between the others.
 		let prefix = table.decor().prefix().and_then(|p| p.as_str()).unwrap_or("").to_owned();
-		if !prefix.starts_with('\n') {
+		if !prefix.starts_with(['\n', '\r']) {
 			table.decor_mut().set_prefix(format!("\n{prefix}"));
 		}
 		let mut parent = doc.as_table_mut();
@@ -624,6 +649,7 @@ fn replace_sections(mut doc: DocumentMut, sections: &[&str], mut block: Document
 		}
 		parent.insert_formatted(last, Item::Table(table));
 	}
+	tails.put(&mut doc, sections[0]);
 	Ok(format!("{}\n", doc.to_string().trim_end()))
 }
 
@@ -757,6 +783,80 @@ mod tests {
 		);
 		assert!(synced.contains(&black), "{synced}");
 		assert!(synced.ends_with(&format!("\n\n{LINTS}")), "{synced}");
+	}
+
+	/// Every kind of place for a comment, around the settings in `[{table}]`, at `version`.
+	fn commented(table: &str, version: &str) -> String {
+		format!(
+			"# Over the header.\n[{table}] # On the header.\n# Over the version.\nversion = \"{version}\" # On the version.\n\n# Apart, over a setting.\n\n# Over a setting.\nmagic-strings = \"warn\" # On a setting.\n# After the last key.\n"
+		)
+	}
+
+	#[test]
+	fn comments_on_a_packages_settings_stay_where_they_are() {
+		let module = |name: &str| {
+			format!("# Over {name}.\n[{PACKAGE_BLACK}.modules.\"{name}\"] # On {name}.\n# In {name}.\nmagic-strings = \"allow\" # Allowed.\n# After {name}.\n")
+		};
+		let settings = |version: &str| format!("{}\n{}\n{}", commented(PACKAGE_BLACK, version), module("a::b"), module("c"));
+		let rest = "# Apart.\n\n# Why.\n[dependencies]\n";
+		let head = format!("{PACKAGE}# After the package.\n");
+		let want = format!("{head}\n{}\n{rest}\n{LINTS}", settings(VERSION));
+		assert_eq!(synced(&format!("{head}\n{}\n{rest}", settings("0.0.1"))), want);
+		assert_eq!(synced(&want), want);
+		// From the end of the manifest, the comments after the last key come along.
+		assert_eq!(synced(&format!("{head}\n{rest}\n{}", settings("0.0.1"))), want);
+		// So do they from before the lints, which are replaced with the comment over them.
+		assert_eq!(synced(&format!("{head}\n{rest}\n{}\n# Old.\n[lints.rust]\nunsafe_code = \"allow\"\n", settings("0.0.1"))), want);
+		// With no other table after them.
+		let alone = format!("{head}\n{}\n# Apart.\n\n{LINTS}", settings(VERSION));
+		assert_eq!(synced(&alone), alone);
+	}
+
+	#[test]
+	fn comments_on_a_workspaces_settings_stay_where_they_are() {
+		let rest = "# Apart.\n\n# Why.\n[profile.release]\nlto = true\n";
+		let lints = LINTS.replace("[lints.", "[workspace.lints.");
+		let want = format!("[workspace]\n# After the workspace.\n\n{}\n{lints}\n{rest}", commented(WORKSPACE_BLACK, VERSION));
+		assert_eq!(synced(&format!("[workspace]\n# After the workspace.\n\n{}\n{rest}", commented(WORKSPACE_BLACK, "0.0.1"))), want);
+		assert_eq!(synced(&want), want);
+		// The settings of a root package, which its own lints follow.
+		let both = format!("{want}\n{PACKAGE}\n{}\n# Apart.\n\n{INHERIT_LINTS}", commented(PACKAGE_BLACK, "0.0.1"));
+		assert_eq!(synced(&both), both);
+	}
+
+	#[test]
+	fn comments_on_a_members_settings_after_the_last_key_go_with_them() {
+		let settings = commented(PACKAGE_BLACK, "0.0.1");
+		let want = format!("{PACKAGE}\n{settings}\n[dependencies]\n# After those.\n\n{INHERIT_LINTS}");
+		assert_eq!(synced_as_member(&format!("{PACKAGE}\n[dependencies]\n# After those.\n\n{settings}\n{INHERIT_LINTS}")), want);
+	}
+
+	#[test]
+	fn comments_on_what_sync_removes_go_to_what_follows() {
+		let table = format!("[{PACKAGE_BLACK}]\nversion = \"{VERSION}\"\n");
+		let cases = [
+			// A setting that isn't one, before one that is, and at the end.
+			("# Over it.\nother = 1 # On it.\nmagic-strings = \"warn\"\n", "# Over it.\n# On it.\nmagic-strings = \"warn\"\n"),
+			("other = 1 # On it.\n# After it.\n", "# On it.\n# After it.\n"),
+			// The header of the modules alone.
+			(
+				"\n# Over them.\n[package.metadata.black.modules] # On them.\n# Under them.\n\n[package.metadata.black.modules.\"a\"]\nmagic-strings = \"allow\"\n",
+				"# Under them.\n\n# Over them.\n# On them.\n[package.metadata.black.modules.\"a\"]\nmagic-strings = \"allow\"\n",
+			),
+			// Settings whose places change take theirs along.
+			(
+				"# Second.\nlossy-bytes = \"warn\" # 2\n# First.\nmagic-strings = \"warn\" # 1\n",
+				"# First.\nmagic-strings = \"warn\" # 1\n# Second.\nlossy-bytes = \"warn\" # 2\n",
+			),
+			// Modules as inline tables, which sync writes with headers.
+			(
+				"# Over them.\nmodules = { a = { magic-strings = \"allow\" } } # On them.\n",
+				"\n# Over them.\n# On them.\n[package.metadata.black.modules.\"a\"]\nmagic-strings = \"allow\"\n",
+			),
+		];
+		for (settings, want) in cases {
+			assert_eq!(synced(&format!("{PACKAGE}\n{table}{settings}\n[dependencies]\n")), format!("{PACKAGE}\n{table}{want}\n[dependencies]\n\n{LINTS}"));
+		}
 	}
 
 	/// The settings that are the level of a check other than the magic strings'.

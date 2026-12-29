@@ -54,6 +54,11 @@ the `[package.metadata.black...]` tables, with their comments, to the same place
 its key, as TOML linters such as Tombi want, and the output is the same however often `sync` runs; that's what `check`
 compares against.
 
+Comments in and around the black tables stay: over a header or a setting, at the end of a line, and after the last key. One
+that starts right under a table's last key, with a blank line after it, belongs to that table; one right over a header
+belongs to the header. A setting that `sync` doesn't know is removed, but its comments go to what follows it. A table it
+doesn't know goes with its comments, as do the lints with the comments in them and right over their headers.
+
 ## Magic strings
 
 `check` reports every string value that appears in two literals of a package's non-test code, and every place it
