@@ -16,6 +16,7 @@ use comments::Tails;
 use console::Console;
 use magic_strings::across_packages::{self, Package};
 use report::{Check, Report};
+use targets::Installed;
 
 mod comments;
 mod console;
@@ -26,6 +27,7 @@ mod prints;
 mod reasons;
 mod report;
 mod sources;
+mod targets;
 mod unbounded_reads;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -44,10 +46,10 @@ const OWNED: [(&str, &str); 3] = [
 const USAGE: &str = "usage: cargo black <sync|check>
   sync   write the standards into this project: rustfmt.toml, clippy.toml, .editorconfig, the lints in Cargo.toml,
          and .vscode/settings.json if there is none
-  check  fail if any of those differ from the standards, if cargo fmt would change anything, if cargo clippy warns,
-         or if a package's non-test code has a string or byte string value in two literals, the same constant defined
-         twice (magic-strings), a result discarded without `let _ =`, a print,
-         a read with no limit (unbounded-reads), or lossy text turned back into bytes (lossy-bytes)
+  check  fail if any of those differ from the standards, if cargo fmt would change anything, if cargo clippy warns
+         (for each of the targets the project lists, if it does), or if a package's non-test code has a string or byte
+         string value in two literals, the same constant defined twice (magic-strings), a result discarded without
+         `let _ =`, a print, a read with no limit (unbounded-reads), or lossy text turned back into bytes (lossy-bytes)
          --warnings  also list the findings that only warn, not just how many there are";
 /// The `check` flag that lists the findings that only warn.
 const WARNINGS_FLAG: &str = "--warnings";
@@ -147,24 +149,27 @@ fn check(list_warnings: bool, console: &mut Console) -> Result<bool, String> {
 		console.error(format_args!("  or move the project to {VERSION} with cargo black sync"))?;
 		return Ok(false);
 	}
+	let manifest = workspace.root.join(MANIFEST);
+	let manifest = manifest.to_str().ok_or("the workspace path isn't UTF-8")?;
+	let toolchain = Installed { manifest };
+	let targets = targets::Plan::of(workspace.targets()?, &toolchain)?;
 	for wanted in workspace.wanted_files()? {
 		if !wanted.is_current()? {
 			console.error(format_args!("{} isn't what the standards say: run cargo black sync", wanted.path.display()))?;
 			ok = false;
 		}
 	}
-	let manifest = workspace.root.join(MANIFEST);
-	let manifest = manifest.to_str().ok_or("the workspace path isn't UTF-8")?;
 	ok &= cargo(manifest, &["fmt", "--all", "--check"])?;
-	ok &= cargo(manifest, &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
+	ok &= targets.run(&toolchain, console)?;
 	ok &= check_sources(&workspace, list_warnings, console)?;
 	Ok(ok)
 }
 
 /// The level of the unbounded-read and the lossy-bytes checks where no table sets it.
 const DEFAULT_LEVEL: magic_strings::Level = magic_strings::Level::Warn;
-/// Every setting of the source checks that a project may set, which sync carries over.
-const CHECK_SETTINGS: [&str; 7] = [
+/// Every setting of the checks that a project may set, which sync carries over.
+const CHECK_SETTINGS: [&str; 8] = [
+	targets::SETTING,
 	magic_strings::SETTING,
 	magic_strings::ELSEWHERE_SETTING,
 	magic_strings::ACROSS_SETTING,
@@ -398,6 +403,8 @@ const NAME_KEY: &str = "name";
 const KIND_KEY: &str = "kind";
 /// The key of the folder a dependency on a package of the workspace names.
 const PATH_KEY: &str = "path";
+/// The key of what cargo builds from a package: its library, binaries, tests and so on. Not what it builds them for.
+const CRATES_KEY: &str = "targets";
 /// The kinds of library whose constants another crate can use: not a procedural macro, nor one for C.
 const LIBRARY_KINDS: [&str; 2] = ["lib", "rlib"];
 
@@ -412,7 +419,7 @@ impl Member {
 		Some(Self {
 			manifest: PathBuf::from(package["manifest_path"].as_str()?),
 			name: text(&package[NAME_KEY])?,
-			library: listed("targets").find(is_library).and_then(|target| text(&target[NAME_KEY])),
+			library: listed(CRATES_KEY).find(is_library).and_then(|target| text(&target[NAME_KEY])),
 			// A normal dependency has no kind. One of the workspace has a path.
 			dependencies: listed("dependencies").filter(|d| d[KIND_KEY].is_null() && d[PATH_KEY].is_string()).filter_map(|d| text(&d[NAME_KEY])).collect(),
 		})
@@ -442,6 +449,22 @@ impl Workspace {
 	fn recorded_version(&self) -> Result<Option<String>, String> {
 		let doc = self.root_manifest()?;
 		black_setting(&doc, owner(&doc), VERSION_KEY)
+	}
+
+	/// The targets the project lists to be checked for, if it does. They are the whole project's, as Clippy checks it all at once: a
+	/// package of a workspace that lists its own is an error, so that nobody thinks they are checked.
+	fn targets(&self) -> Result<Option<Vec<String>>, String> {
+		use targets::SETTING;
+		let root = self.root_manifest()?;
+		let owner = owner(&root);
+		if owner == WORKSPACE_BLACK {
+			for Member { manifest, .. } in &self.members {
+				if black_item(&read_manifest(manifest)?, PACKAGE_BLACK, SETTING).is_some() {
+					return Err(format!("{}: {SETTING} in [{PACKAGE_BLACK}] has no effect in a workspace: list them in [{WORKSPACE_BLACK}]", manifest.display()));
+				}
+			}
+		}
+		black_item(&root, owner, SETTING).map(|setting| targets::listed(setting, &format!("[{owner}]"))).transpose()
 	}
 
 	/// Every file the standards decide, with the contents they want: the owned files, and each manifest's lints.
@@ -871,6 +894,15 @@ mod tests {
 			assert!(package.contains(&format!("version = \"{VERSION}\"\n{setting}\n\n{module}\n")), "{package}");
 			let workspace = synced(&format!("[workspace]\n\n[{WORKSPACE_BLACK}]\n{setting}\n"));
 			assert!(workspace.contains(&format!("version = \"{VERSION}\"\n{setting}\n")), "{workspace}");
+		}
+	}
+
+	#[test]
+	fn the_targets_survive_sync() {
+		let setting = "# Ours.\ntargets = [\n\t\"host-tuple\", # here\n\t\"x86_64-pc-windows-msvc\",\n] # Both.\n";
+		for (head, table) in [(PACKAGE, PACKAGE_BLACK), ("[workspace]\n", WORKSPACE_BLACK)] {
+			let synced = synced(&format!("{head}\n[{table}]\nversion = \"0.0.1\"\n{setting}"));
+			assert!(synced.contains(&format!("version = \"{VERSION}\"\n{setting}")), "{synced}");
 		}
 	}
 

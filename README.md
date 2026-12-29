@@ -38,7 +38,7 @@ cargo install --git https://github.com/Brendan-Black/black-rust --tag v0.6.0   #
 | Command | What it does |
 |---|---|
 | `cargo black sync` | Writes `rustfmt.toml`, `clippy.toml` and `.editorconfig`, and puts the lints in `Cargo.toml` (`[workspace.lints]` in a workspace, with `lints.workspace = true` in each package). Creates `.vscode/settings.json` if there is none, or lists what to change in an existing one. |
-| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns, or if a package has a [magic string](#magic-strings), the same constant defined twice, a [result discarded](#discarded-results) without `let _ =`, a [print](#printing), or (by their settings) an [unbounded read](#unbounded-reads) or [lossy text turned back into bytes](#lossy-bytes). For CI and before a commit. |
+| `cargo black check` | Fails if any of those files differ from the standards, if `cargo fmt` would change anything, if `cargo clippy --all-targets` warns (for each of the project's [targets](#targets), if it lists them), or if a package has a [magic string](#magic-strings), the same constant defined twice, a [result discarded](#discarded-results) without `let _ =`, a [print](#printing), or (by their settings) an [unbounded read](#unbounded-reads) or [lossy text turned back into bytes](#lossy-bytes). For CI and before a commit. |
 
 The standards are compiled into `cargo black`, and `sync` records its version in `Cargo.toml`
 (`[package.metadata.black]` or `[workspace.metadata.black]`). `check` refuses to run with a different version, so a
@@ -58,6 +58,38 @@ Comments in and around the black tables stay: over a header or a setting, at the
 that starts right under a table's last key, with a blank line after it, belongs to that table; one right over a header
 belongs to the header. A setting that `sync` doesn't know is removed, but its comments go to what follows it. A table it
 doesn't know goes with its comments, as do the lints with the comments in them and right over their headers.
+
+## Targets
+
+rustc and Clippy see only the code that builds for the target they run for: on Linux, a file under `#![cfg(windows)]`
+is never looked at. A project with such code lists the targets it is to be checked for, in `[package.metadata.black]`, or in
+a workspace's root in `[workspace.metadata.black]`:
+
+```toml
+[package.metadata.black]
+targets = ["host-tuple", "x86_64-pc-windows-msvc"]
+```
+
+`check` then runs Clippy once for each, one after another, and `sync` keeps the setting. What is listed is what is checked:
+
+- **Without the setting**, Clippy runs once, for cargo's default: this machine, or what `CARGO_BUILD_TARGET` or
+  `.cargo/config.toml` say.
+- **With it**, neither those nor this machine are added. `"host-tuple"`, cargo's own word for it, is this machine, whichever
+  it is. A target listed twice, by that word and by its name, is checked once.
+- **A target whose standard library isn't installed** fails the check, with the `rustup target add` command that installs
+  it; the others are still checked. A name rustc doesn't know, an empty list, or a list in a package of a workspace, which
+  Clippy checks as a whole, is an error before anything runs.
+
+Each target's findings follow a line that names it (`clippy for x86_64-pc-windows-msvc:`), and the targets that failed are
+named again after the last. A finding in code that several targets share is shown for each of them.
+
+Each target has a folder of its own in `target/`, so going from one to the next rebuilds nothing, but the first check for
+each compiles the dependencies again. Nothing is linked or run for a target, so it needs no linker; a dependency whose
+build script compiles C may need a compiler for it. The checks below read the source files, whatever `#[cfg(..)]` says
+(but for `test`), so they run once and cover every target's code.
+
+rust-analyzer checks for one target, this machine unless `rust-analyzer.cargo.target` names another, so the editor doesn't
+show what only another target finds.
 
 ## Magic strings
 

@@ -100,3 +100,43 @@ fn constants_across_packages_at_each_level() {
 	let (passed, said) = package.check("", &["check", "--warnings"]);
 	assert!(passed && said.contains("none is public in a crate that another of them depends on"), "{said}");
 }
+
+/// A target rustc knows and rustup has no standard library for, so it is never installed.
+const NOT_INSTALLED: &str = "riscv32-wrs-vxworks";
+
+#[test]
+fn the_targets_listed_are_the_ones_checked() {
+	let test = "#[test]\nfn t() {\n\tlet unused = 1;\n}\n";
+	// Cargo's default is a target that can't be checked here, so only a run for the one listed can find anything.
+	let config = format!("[build]\ntarget = \"{NOT_INSTALLED}\"\n");
+	let package = Package::new("targets", &[("src/lib.rs", "\n"), ("tests/t.rs", test), (".cargo/config.toml", &config)]);
+	let set = |targets: &str| format!("\n[workspace.metadata.black]\ntargets = [{targets}]\n");
+
+	let (passed, said) = package.check("", &["check"]);
+	assert!(!passed && !said.contains("unused variable") && !said.contains("clippy for"), "{said}");
+
+	let (passed, said) = package.check(&set("\"host-tuple\""), &["check"]);
+	assert!(!passed && said.contains("unused variable") && said.contains("clippy for ") && said.contains("clippy failed for "), "{said}");
+
+	package.write("tests/t.rs", "#[test]\nfn t() {}\n");
+	let (passed, said) = package.black(&["check"]);
+	assert!(passed && !said.contains("clippy failed for "), "{said}");
+
+	package.write("tests/t.rs", test);
+	let (passed, said) = package.check(&set(&format!("\"{NOT_INSTALLED}\", \"host-tuple\"")), &["check"]);
+	assert!(!passed && said.contains("unused variable") && said.contains(&format!("`rustup target add {NOT_INSTALLED}`")), "{said}");
+}
+
+#[test]
+fn targets_that_cant_be_checked_are_errors() {
+	let package = Package::new(
+		"wrong_targets",
+		&[("src/lib.rs", "\n"), ("b/src/lib.rs", "\n"), (MEMBER, "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")],
+	);
+	let (passed, said) = package.check("\n[workspace.metadata.black]\ntargets = [\"x86_64-widnows\"]\n", &["check"]);
+	assert!(!passed && said.contains("targets lists \"x86_64-widnows\"") && !said.contains("clippy for"), "{said}");
+
+	// In a package of a workspace, where nothing would read them.
+	let (passed, said) = package.check("\n[package.metadata.black]\ntargets = [\"host-tuple\"]\n", &["check"]);
+	assert!(!passed && said.contains("has no effect in a workspace"), "{said}");
+}
