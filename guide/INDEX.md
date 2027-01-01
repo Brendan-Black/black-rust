@@ -29,6 +29,7 @@ A rule with no file here applies as written, and a file whose rule is Rust's own
 | [correctness/values/bound-input](correctness/values/bound-input.md) | `Read::take`, checked arithmetic, recursion, `get` |
 | [correctness/values/compare-identity](correctness/values/compare-identity.md) | device and inode; `canonicalize`; `to_lowercase` |
 | [correctness/values/monotonic-time](correctness/values/monotonic-time.md) | `Instant`, not `SystemTime` |
+| [correctness/values/memory-safety](correctness/values/memory-safety.md) | `unsafe` only for `std::arch`; `#[target_feature]`, one `#[expect]` at the call; a trait as the seam |
 | [conventions/testing/self-contained](conventions/testing/self-contained.md) | no `thread::sleep`, tests run in parallel, `set_var` |
 | [conventions/testing/substantive](conventions/testing/substantive.md) | `cargo test` hides a skip: fail unless an environment variable allows it, and show it |
 | [conventions/testing/pseudos](conventions/testing/pseudos.md) | a pseudo behind a trait |
@@ -46,7 +47,7 @@ through rust-analyzer with `check.command = "clippy"`.
 | Don't swallow errors (correctness) | `unused_must_use = "forbid"`: an ignored `Result` is an error no `#[allow]` lifts; Clippy's `let_underscore_must_use`; `cargo black check`: `drop(call())` and a `match` that does nothing with a `Result` are errors ([README](../README.md#discarded-results)) |
 | A reason for every lint relaxed | Clippy's `allow_attributes_without_reason` |
 | Messages for the person debugging | Clippy's `unwrap_used` (tests may unwrap) |
-| Memory safety doesn't rest on people | `unsafe_code`, with `#[expect]` and a reason where it must be used |
+| Memory safety doesn't rest on people | `unsafe_code`, with `#[expect]` and a reason where it uses the hardware |
 | One writer for the terminal | `cargo black check`: `println!` and its kin in non-test code, without a `// may print: ` reason, are errors; the editor doesn't show them ([README](../README.md#printing)) |
 | Everything from outside has a limit | `cargo black check`: a whole file or stream read without `.take(..)` or a `// no limit: ` reason is a warning; `unbounded-reads` changes the level ([README](../README.md#unbounded-reads)) |
 | Bytes aren't text | `cargo black check`: lossy text turned back into bytes or a path, without a `// lossy: ` reason, is a warning; `lossy-bytes` changes the level ([README](../README.md#lossy-bytes)) |
